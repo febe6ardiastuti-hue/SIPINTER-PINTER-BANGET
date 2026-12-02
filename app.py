@@ -1,5 +1,6 @@
 """app.py — SIPINTER (Sistem Informasi Peminjaman Interaktif dan Terpadu)."""
 import base64
+import importlib
 import json
 import logging
 import os
@@ -12,6 +13,20 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 import database as db
+
+_API_AUTENTIKASI_DB = (
+    "jumlah_pengguna",
+    "autentikasi_pengguna",
+    "buat_admin_awal",
+    "buat_pengguna",
+    "daftar_pengguna",
+)
+if any(not hasattr(db, nama) for nama in _API_AUTENTIKASI_DB):
+    db = importlib.reload(db)
+if any(not hasattr(db, nama) for nama in _API_AUTENTIKASI_DB):
+    raise ImportError(
+        f"Modul database yang dimuat tidak menyediakan API autentikasi: {db.__file__}"
+    )
 
 # ================= KONFIG =================
 st.set_page_config(page_title="SIPINTER", layout="wide")
@@ -42,10 +57,11 @@ div.stButton > button[kind="primary"]:hover { background: #2d4d69; border-color:
 """, unsafe_allow_html=True)
 
 db.inisialisasi()
-db.refresh_status()
 
 for k, v in {"halaman": "Dashboard", "detail_trx": None, "detail_pem": None, "detail_buk": None, "flash": None, "mode_tambah": False}.items():
     st.session_state.setdefault(k, v)
+for key in st.session_state.pop("_clear_sensitive_keys", []):
+    st.session_state.pop(key, None)
 
 # ================= UTIL =================
 BULAN = ["Jan","Feb","Mar","Apr","Mei","Jun","Jul","Agu","Sep","Okt","Nov","Des"]
@@ -64,6 +80,7 @@ def badge(s):
         "DIPINJAM": ("#1e3a8a", "DIPINJAM"),
         "TERLAMBAT": ("#b45309", "TERLAMBAT"),
         "DIKEMBALIKAN": ("#4b5563", "DIKEMBALIKAN"),
+        "DIBATALKAN": ("#dc2626", "DIBATALKAN"),
     }
     c, teks = cfg.get(s, ("#0d6efd", s))
     return (f'<span style="background:{c};color:#fff;padding:4px 12px;border-radius:12px;font-size:12px;font-weight:600">{teks}</span>')
@@ -148,6 +165,110 @@ def tampil_flash():
         }.get(tipe, st.info)
         notifier(msg)
 
+
+def _pesan_autentikasi(pesan):
+    st.session_state["_auth_notice"] = pesan
+
+
+def _tampilkan_pesan_autentikasi():
+    pesan = st.session_state.pop("_auth_notice", None)
+    if pesan:
+        st.error(pesan)
+
+
+def halaman_login():
+    _, logo_col, title_col, _ = st.columns([1, 1, 3, 1])
+    with logo_col:
+        if logo_path.exists():
+            st.image(str(logo_path), width=120)
+    with title_col:
+        st.markdown(
+            "<div style='padding-top:12px'>"
+            "<h1 style='margin-bottom:2px;color:#1e3a8a;'>SIPINTER</h1>"
+            "<p style='margin:0;color:#64748b;font-size:16px;'>"
+            "Sistem Informasi Peminjaman Interaktif dan Terpadu</p>"
+            "<p style='margin-top:10px;color:#475569;'>"
+            "Kelola layanan perpustakaan dengan mudah dan terintegrasi.</p>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    st.markdown("---")
+    _tampilkan_pesan_autentikasi()
+
+    if db.jumlah_pengguna() == 0:
+        st.subheader("Buat akun admin pertama")
+        st.info(
+            "Belum ada akun pada database ini. Buat akun admin pertama untuk "
+            "mengamankan dan mengelola akses aplikasi."
+        )
+        with st.form("form_admin_awal"):
+            username = st.text_input(
+                "Username", key="setup_username",
+                help="3-32 karakter: huruf, angka, titik, garis bawah, atau tanda hubung.",
+            )
+            password = st.text_input(
+                "Password", type="password", key="setup_password",
+                help=f"Minimal {db.PASSWORD_MIN_LENGTH} karakter.",
+            )
+            konfirmasi = st.text_input(
+                "Konfirmasi Password", type="password",
+                key="setup_password_confirmation",
+            )
+            buat_admin = st.form_submit_button(
+                "Buat Admin dan Masuk", type="primary",
+            )
+        if buat_admin:
+            if password != konfirmasi:
+                _pesan_autentikasi("Konfirmasi password tidak cocok.")
+                st.session_state["_clear_sensitive_keys"] = [
+                    "setup_password", "setup_password_confirmation",
+                ]
+                st.rerun()
+            try:
+                pengguna = db.buat_admin_awal(username, password)
+            except ValueError as error:
+                _pesan_autentikasi(str(error))
+                st.session_state["_clear_sensitive_keys"] = [
+                    "setup_password", "setup_password_confirmation",
+                ]
+                st.rerun()
+            except sqlite3.IntegrityError:
+                _pesan_autentikasi(
+                    "Admin awal sudah dibuat. Silakan masuk dengan akun yang ada."
+                )
+                st.session_state["_clear_sensitive_keys"] = [
+                    "setup_password", "setup_password_confirmation",
+                ]
+                st.rerun()
+            st.session_state["pengguna_login"] = pengguna
+            st.session_state["halaman"] = "Dashboard"
+            st.session_state["_clear_sensitive_keys"] = [
+                "setup_username", "setup_password", "setup_password_confirmation",
+            ]
+            st.rerun()
+        return
+
+    st.subheader("Masuk")
+    with st.form("form_login"):
+        username = st.text_input("Username", key="login_username")
+        password = st.text_input(
+            "Password", type="password", key="login_password",
+        )
+        masuk = st.form_submit_button("Masuk", type="primary")
+    if masuk:
+        pengguna = db.autentikasi_pengguna(username, password)
+        if not pengguna:
+            _pesan_autentikasi("Username atau password salah.")
+            st.session_state["_clear_sensitive_keys"] = ["login_password"]
+            st.rerun()
+        st.session_state["pengguna_login"] = pengguna
+        st.session_state["halaman"] = "Dashboard"
+        st.session_state["_clear_sensitive_keys"] = [
+            "login_username", "login_password",
+        ]
+        st.rerun()
+
+
 def buka_detail_trx(i): st.session_state.update(detail_trx=i, detail_pem=None, detail_buk=None)
 def buka_detail_pem(i): st.session_state.update(detail_pem=i, detail_trx=None, detail_buk=None)
 def buka_detail_buk(i): st.session_state.update(detail_buk=i, detail_trx=None, detail_pem=None)
@@ -169,16 +290,19 @@ def wa_terlambat(t, p, b, hari, denda):
     return f"""Yth. {p['nama']},\n\nBerdasarkan catatan sistem, peminjaman buku Anda telah melewati batas waktu.\n\n*Buku:* {b['judul']}\n*Batas Kembali:* {tgl(t['tanggal_tenggat'])}\n*Keterlambatan:* {hari} hari\n*Total Denda:* Rp{denda:,}\n\nMohon segera kembalikan buku. Terima kasih.\n\nAdministrasi SIPINTER""".replace(",", ".")
 
 # ================= SIDEBAR =================
-def render_sidebar():
+def render_sidebar(pengguna):
     nav_icons = {
         "Peminjaman": ":material/bookmark_add:",
         "Pengembalian": ":material/assignment_return:",
         "Transaksi": ":material/receipt_long:",
         "Denda": ":material/payments:",
+        "Laporan": ":material/analytics:",
         "Buku": ":material/menu_book:",
         "Anggota": ":material/group:",
         "Penulis": ":material/edit_note:",
         "Penerbit": ":material/business:",
+        "Kategori": ":material/category:",
+        "Pengguna": ":material/manage_accounts:",
     }
     with st.sidebar:
         _, logo_center, _ = st.columns([1, 2, 1])
@@ -207,7 +331,7 @@ def render_sidebar():
             st.markdown('</div>', unsafe_allow_html=True)
 
         st.markdown('<div class="menu-kategori">TRANSAKSI</div>', unsafe_allow_html=True)
-        for nama in ["Transaksi", "Denda"]:
+        for nama in ["Transaksi", "Denda", "Laporan"]:
             aktif = "menu-active" if st.session_state["halaman"] == nama else ""
             st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
             if st.button(
@@ -218,7 +342,10 @@ def render_sidebar():
             st.markdown('</div>', unsafe_allow_html=True)
 
         st.markdown('<div class="menu-kategori">MASTER DATA</div>', unsafe_allow_html=True)
-        for nama in ["Buku", "Anggota", "Penulis", "Penerbit"]:
+        master_data = ["Buku", "Anggota", "Penulis", "Penerbit", "Kategori"]
+        if pengguna["role"] == "admin":
+            master_data.append("Pengguna")
+        for nama in master_data:
             aktif = "menu-active" if st.session_state["halaman"] == nama else ""
             st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
             if st.button(
@@ -227,6 +354,32 @@ def render_sidebar():
             ):
                 st.session_state.update(halaman=nama, mode_tambah=False); tutup_detail(); st.rerun()
             st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown("---")
+        peran = "Admin" if pengguna["role"] == "admin" else "Petugas"
+        st.caption(f"Masuk sebagai **{pengguna['username']}** ({peran})")
+        with st.expander("Ganti Password"):
+            with st.form("form_ganti_password", clear_on_submit=True):
+                lama = st.text_input("Password Lama", type="password", key="change_old_password")
+                baru = st.text_input("Password Baru", type="password", key="change_new_password")
+                konfirmasi = st.text_input("Konfirmasi Password Baru", type="password", key="change_confirm_password")
+                ubah = st.form_submit_button("Simpan Password Baru")
+            if ubah:
+                if baru != konfirmasi:
+                    st.error("Konfirmasi password baru tidak cocok.")
+                else:
+                    try:
+                        db.ubah_password(pengguna["id"], lama, baru)
+                    except ValueError as error:
+                        st.error(str(error))
+                    else:
+                        st.success("Password berhasil diubah.")
+        if st.button(
+            "Keluar", key="logout_button", icon=":material/logout:",
+            use_container_width=True,
+        ):
+            st.session_state.clear()
+            st.rerun()
 
 # ================= HALAMAN: DASHBOARD =================
 def halaman_dashboard():
@@ -498,7 +651,8 @@ def halaman_peminjaman():
     if st.button("Proses Peminjaman", type="primary", icon=":material/bookmark_add:"):
         try:
             id_trx, kode, tenggat = db.proses_peminjaman(
-                pem["id"], buk["id"], no_wa_final, hari_ini
+                pem["id"], buk["id"], no_wa_final, hari_ini,
+                st.session_state.get("pengguna_login"),
             )
         except (ValueError, sqlite3.Error) as error:
             st.error(f"Peminjaman gagal diproses: {error}")
@@ -545,7 +699,10 @@ def halaman_pengembalian():
 
             if st.button("Proses Pengembalian & Lunas Denda", key=f"kembali_{t['id']}", type="primary", icon=":material/assignment_return:"):
                 try:
-                    hari, denda = db.proses_pengembalian(t["id"], date.today())
+                    hari, denda = db.proses_pengembalian(
+                        t["id"], date.today(),
+                        st.session_state.get("pengguna_login"),
+                    )
                 except (ValueError, sqlite3.Error) as error:
                     st.error(f"Pengembalian gagal diproses: {error}")
                 else:
@@ -619,23 +776,8 @@ def halaman_master_buku():
         
     if st.session_state.get("mode_tambah") == "buku":
         kategori_buku = list(db.KATEGORI_BUKU)
-        st.session_state.setdefault("buku_kategori_baru", kategori_buku[0])
-        st.write("**Pilih Kategori Buku**")
-        kategori_cols = st.columns(4)
-        for index, kategori in enumerate(kategori_buku):
-            if kategori_cols[index % 4].button(
-                kategori,
-                key=f"pilih_kategori_buku_{index}",
-                type=(
-                    "primary"
-                    if st.session_state["buku_kategori_baru"] == kategori
-                    else "secondary"
-                ),
-                use_container_width=True,
-            ):
-                st.session_state["buku_kategori_baru"] = kategori
-        kat = st.session_state["buku_kategori_baru"]
-        st.caption(f"Kode buku berikutnya: {db.generate_kode_buku(kat)}")
+        if st.session_state.get("form_buku_kategori") not in kategori_buku:
+            st.session_state["form_buku_kategori"] = kategori_buku[0]
 
         with st.form("form_tambah_buku"):
             st.subheader("Form Tambah Buku")
@@ -643,6 +785,10 @@ def halaman_master_buku():
             judul = c1.text_input("Judul Buku", placeholder="Cth: Belajar Python")
             isbn = c2.text_input("ISBN", placeholder="Cth: 978602...")
             tahun = c2.number_input("Tahun Terbit", 1900, 2100, 2024)
+            kat = c1.selectbox(
+                "Kategori Buku", kategori_buku, key="form_buku_kategori",
+            )
+            st.caption(f"Kode buku berikutnya: {db.generate_kode_buku(kat)}")
             
             penulis_all = db.q("SELECT * FROM penulis ORDER BY nama_penulis")
             penerbit_all = db.q("SELECT * FROM penerbit ORDER BY nama_penerbit")
@@ -853,46 +999,85 @@ def halaman_master_buku():
                 st.session_state["konfirmasi_buku"] = {"aksi": "hapus", "id": b["id"]}
                 st.rerun()
 
+def _kapitalisasi_input(kunci):
+    st.session_state[kunci] = st.session_state[kunci].upper()
+
+
 def halaman_master_anggota():
     st.title("Data Anggota")
+    st.session_state.setdefault("tambah_anggota_versi", 0)
     
     if st.button("Tambah Anggota", type="primary", icon=":material/person_add:"):
         st.session_state["mode_edit_peminjam"] = None
+        st.session_state["konfirmasi_peminjam"] = None
         st.session_state["mode_tambah"] = "anggota"
+        st.session_state["tambah_anggota_versi"] += 1
         
     if st.session_state.get("mode_tambah") == "anggota":
-        with st.form("form_tambah_anggota"):
-            st.subheader("Form Tambah Anggota")
-            
-            nim = st.text_input("NIM (Angka saja)", placeholder="Contoh: 20241001")
-            nama = st.text_input("Nama Lengkap", placeholder="Contoh: Kylie Jenner")
-            wa = st.text_input("No WhatsApp (Awali dengan 62)", placeholder="Contoh: 6281234567890")
-            
-            jurusan_options = list(db.DATA_JURUSAN_PRODI_KELAS)
-            jur = st.selectbox("Pilih Jurusan", jurusan_options)
+        st.subheader("Form Tambah Anggota")
+        key_awal = f"tambah_anggota_{st.session_state['tambah_anggota_versi']}"
+        nim = st.text_input(
+            "NIM (8 digit angka)", placeholder="Contoh: 45224310",
+            max_chars=8, help="Masukkan tepat 8 digit angka tanpa spasi atau tanda baca.",
+            key=f"{key_awal}_nim",
+        )
+        nama = st.text_input(
+            "Nama Lengkap", placeholder="Nama akan otomatis menjadi HURUF KAPITAL",
+            key=f"{key_awal}_nama", on_change=_kapitalisasi_input,
+            args=(f"{key_awal}_nama",),
+        )
+        wa = st.text_input(
+            "No WhatsApp (opsional, awali dengan 62)",
+            placeholder="Contoh: 6281234567890", key=f"{key_awal}_wa",
+        )
+
+        jurusan_options = sorted(db.DATA_JURUSAN_PRODI_KELAS)
+        if not jurusan_options:
+            st.error("Pilihan jurusan belum tersedia pada data master.")
+        else:
+            jur = st.selectbox(
+                "Pilih Jurusan", jurusan_options, key=f"{key_awal}_jurusan",
+            )
             list_prodi = db.DATA_JURUSAN_PRODI_KELAS[jur]
-            prodi_opt = sorted({prodi for prodi, _ in list_prodi})
-            prodi = st.selectbox("Pilih Program Studi", prodi_opt)
+            prodi_options = sorted({prodi for prodi, _ in list_prodi})
+            prodi = st.selectbox(
+                "Pilih Program Studi", prodi_options, key=f"{key_awal}_prodi",
+            )
             kelas_options = sorted({
                 kelas for nama_prodi, kelas in list_prodi if nama_prodi == prodi
             })
-            kelas = st.selectbox("Pilih Kelas", kelas_options)
-            
-            if st.form_submit_button("Simpan Anggota", icon=":material/save:"):
-                if not db.validasi_nim(nim):
-                    st.error("Format NIM tidak valid. NIM hanya boleh berisi angka.")
-                elif not db.validasi_wa(wa):
-                    st.error("Format WhatsApp tidak valid. Nomor harus diawali 62 dan terdiri dari 8-13 digit.")
+            kelas = st.selectbox(
+                "Pilih Kelas", kelas_options, key=f"{key_awal}_kelas",
+            )
+
+            if st.button("Simpan Anggota", key=f"{key_awal}_simpan", icon=":material/save:"):
+                nim_baru = nim.strip()
+                nama_baru = nama.strip().upper()
+                wa_baru = wa.strip()
+                if not db.validasi_nim(nim_baru):
+                    st.error("NIM harus tepat 8 digit angka.")
+                elif not nama_baru:
+                    st.error("Nama lengkap wajib diisi.")
+                elif wa_baru and not db.validasi_wa(wa_baru):
+                    st.error("WhatsApp harus diawali 62 dan terdiri dari 10-15 digit.")
                 else:
                     try:
-                        db.x("INSERT INTO peminjam (nim,nama,program_studi,jurusan,kelas,no_whatsapp) VALUES (?,?,?,?,?,?)", (nim, nama, prodi, jur, kelas, wa))
-                        st.success("Anggota berhasil ditambahkan.")
+                        db.x(
+                            """INSERT INTO peminjam
+                               (nim,nama,program_studi,jurusan,kelas,no_whatsapp)
+                               VALUES (?,?,?,?,?,?)""",
+                            (nim_baru, nama_baru, prodi, jur, kelas, wa_baru),
+                        )
+                    except sqlite3.IntegrityError:
+                        st.error("Gagal menambahkan anggota. NIM tersebut sudah terdaftar.")
+                    else:
                         st.session_state["mode_tambah"] = False
+                        st.session_state["tambah_anggota_versi"] += 1
+                        flash("Anggota berhasil ditambahkan.")
                         st.rerun()
-                    except Exception as e: 
-                        st.error(f"Gagal menambahkan anggota. NIM mungkin sudah terdaftar: {e}")
-        if st.button("Batal", icon=":material/close:"):
-            st.session_state["mode_tambah"] = False; st.rerun()
+        if st.button("Batal", key="batal_tambah_anggota", icon=":material/close:"):
+            st.session_state["mode_tambah"] = False
+            st.rerun()
         st.markdown("---")
 
     edit_id = st.session_state.get("mode_edit_peminjam")
@@ -903,67 +1088,98 @@ def halaman_master_anggota():
             st.error("Anggota yang akan diedit tidak ditemukan.")
         else:
             anggota_edit = rows[0]
-            with st.form(f"form_edit_peminjam_{edit_id}"):
-                st.subheader(f"Edit Anggota: {anggota_edit['nama']}")
-                c1, c2 = st.columns(2)
-                nim_edit = c1.text_input("NIM (Angka saja)", value=anggota_edit["nim"])
-                nama_edit = c2.text_input("Nama Lengkap", value=anggota_edit["nama"])
-                jurusan_options = list(db.DATA_JURUSAN_PRODI_KELAS)
-                if anggota_edit["jurusan"] not in jurusan_options:
-                    jurusan_options.append(anggota_edit["jurusan"])
-                jurusan_edit = st.selectbox(
-                    "Pilih Jurusan", jurusan_options,
-                    index=jurusan_options.index(anggota_edit["jurusan"]),
-                    key=f"edit_pem_jurusan_{edit_id}",
-                )
-                prodi_data = db.DATA_JURUSAN_PRODI_KELAS.get(jurusan_edit, [])
-                prodi_labels = sorted({prodi for prodi, _ in prodi_data})
-                if anggota_edit["program_studi"] not in prodi_labels:
-                    prodi_labels.append(anggota_edit["program_studi"])
-                prodi_labels.sort()
-                prodi_edit = st.selectbox(
-                    "Pilih Program Studi", prodi_labels,
-                    index=prodi_labels.index(anggota_edit["program_studi"]),
-                    key=f"edit_pem_prodi_{edit_id}",
-                )
-                kelas_options = sorted({
-                    kelas for prodi, kelas in prodi_data if prodi == prodi_edit
-                })
-                if anggota_edit["kelas"] not in kelas_options:
-                    kelas_options.append(anggota_edit["kelas"])
-                    kelas_options.sort()
-                kelas_edit = st.selectbox(
-                    "Pilih Kelas", kelas_options,
-                    index=kelas_options.index(anggota_edit["kelas"]),
-                    key=f"edit_pem_kelas_{edit_id}",
-                )
-                wa_edit = st.text_input(
-                    "No WhatsApp (Awali dengan 62)", value=anggota_edit["no_whatsapp"],
-                )
-                if st.form_submit_button("Lanjutkan", icon=":material/arrow_forward:"):
-                    if not nim_edit.strip() or (
-                        nim_edit.strip() != anggota_edit["nim"]
-                        and not db.validasi_nim(nim_edit.strip())
-                    ):
-                        st.error("Format NIM tidak valid. NIM baru hanya boleh berisi angka.")
-                    elif not nama_edit.strip():
-                        st.error("Nama lengkap wajib diisi.")
-                    elif not db.validasi_wa(wa_edit.strip()):
-                        st.error("Format WhatsApp tidak valid. Nomor harus diawali 62 dan berisi 8-13 digit setelahnya.")
-                    else:
-                        st.session_state["konfirmasi_peminjam"] = {
-                            "aksi": "edit",
-                            "id": edit_id,
-                            "data": {
-                                "nim": nim_edit.strip(),
-                                "nama": nama_edit.strip(),
-                                "program_studi": prodi_edit,
-                                "jurusan": jurusan_edit,
-                                "kelas": kelas_edit,
-                                "no_whatsapp": wa_edit.strip(),
-                            },
-                        }
-                        st.rerun()
+            st.session_state.setdefault("edit_peminjam_versi", 0)
+            key_awal = f"edit_peminjam_{edit_id}_{st.session_state['edit_peminjam_versi']}"
+            st.subheader(f"Edit Anggota: {anggota_edit['nama']}")
+            c1, c2 = st.columns(2)
+            nim_edit = c1.text_input(
+                "NIM (8 digit angka)", value=anggota_edit["nim"], max_chars=8,
+                help="Masukkan tepat 8 digit angka tanpa spasi atau tanda baca.",
+                key=f"{key_awal}_nim",
+            )
+            nama_key = f"{key_awal}_nama"
+            st.session_state.setdefault(nama_key, anggota_edit["nama"])
+            nama_edit = c2.text_input(
+                "Nama Lengkap", key=nama_key, on_change=_kapitalisasi_input,
+                args=(nama_key,),
+            )
+            wa_edit = st.text_input(
+                "No WhatsApp (opsional, awali dengan 62)",
+                value=anggota_edit["no_whatsapp"], key=f"{key_awal}_wa",
+            )
+            jurusan_options = sorted(db.DATA_JURUSAN_PRODI_KELAS)
+            if anggota_edit["jurusan"] not in jurusan_options:
+                jurusan_options.append(anggota_edit["jurusan"])
+            jurusan_key = f"{key_awal}_jurusan"
+            jurusan_edit = st.selectbox(
+                "Pilih Jurusan", jurusan_options,
+                index=jurusan_options.index(anggota_edit["jurusan"]),
+                key=jurusan_key,
+            )
+            prodi_data = db.DATA_JURUSAN_PRODI_KELAS.get(jurusan_edit, [])
+            prodi_options = sorted({prodi for prodi, _ in prodi_data})
+            if (
+                jurusan_edit == anggota_edit["jurusan"]
+                and anggota_edit["program_studi"] not in prodi_options
+            ):
+                prodi_options.append(anggota_edit["program_studi"])
+                prodi_options.sort()
+            prodi_key = f"{key_awal}_prodi"
+            prodi_default = (
+                anggota_edit["program_studi"]
+                if anggota_edit["program_studi"] in prodi_options
+                else prodi_options[0]
+            )
+            if st.session_state.get(prodi_key) not in prodi_options:
+                st.session_state[prodi_key] = prodi_default
+            prodi_edit = st.selectbox(
+                "Pilih Program Studi", prodi_options, key=prodi_key,
+            )
+            kelas_options = sorted({
+                kelas for prodi, kelas in prodi_data if prodi == prodi_edit
+            })
+            if (
+                jurusan_edit == anggota_edit["jurusan"]
+                and prodi_edit == anggota_edit["program_studi"]
+                and anggota_edit["kelas"] not in kelas_options
+            ):
+                kelas_options.append(anggota_edit["kelas"])
+                kelas_options.sort()
+            kelas_key = f"{key_awal}_kelas"
+            kelas_default = (
+                anggota_edit["kelas"]
+                if anggota_edit["kelas"] in kelas_options
+                else kelas_options[0]
+            )
+            if st.session_state.get(kelas_key) not in kelas_options:
+                st.session_state[kelas_key] = kelas_default
+            kelas_edit = st.selectbox(
+                "Pilih Kelas", kelas_options, key=kelas_key,
+            )
+            if st.button("Lanjutkan", key=f"{key_awal}_lanjut", icon=":material/arrow_forward:"):
+                nim_baru = nim_edit.strip()
+                nama_baru = nama_edit.strip().upper()
+                wa_baru = wa_edit.strip()
+                if not db.validasi_nim(nim_baru):
+                    st.error("NIM harus tepat 8 digit angka.")
+                elif not nama_baru:
+                    st.error("Nama lengkap wajib diisi.")
+                elif wa_baru and not db.validasi_wa(wa_baru):
+                    st.error("WhatsApp harus diawali 62 dan terdiri dari 10-15 digit.")
+                else:
+                    st.session_state["konfirmasi_peminjam"] = {
+                        "aksi": "edit",
+                        "id": edit_id,
+                        "data": {
+                            "nim": nim_baru,
+                            "nama": nama_baru,
+                            "program_studi": prodi_edit,
+                            "jurusan": jurusan_edit,
+                            "kelas": kelas_edit,
+                            "no_whatsapp": wa_baru,
+                        },
+                    }
+                    st.rerun()
             if st.button("Batal Edit", key="batal_edit_peminjam", icon=":material/close:"):
                 st.session_state["mode_edit_peminjam"] = None
                 st.rerun()
@@ -1092,7 +1308,11 @@ def halaman_master_anggota():
             edit, hapus = st.columns(2)
             if edit.button("Edit", key=f"ep_{p['id']}", icon=":material/edit:"):
                 st.session_state["mode_tambah"] = False
+                st.session_state["konfirmasi_peminjam"] = None
                 st.session_state["mode_edit_peminjam"] = p["id"]
+                st.session_state["edit_peminjam_versi"] = (
+                    st.session_state.get("edit_peminjam_versi", 0) + 1
+                )
                 st.rerun()
             if hapus.button("Hapus", key=f"hp_{p['id']}", icon=":material/delete:"):
                 st.session_state["konfirmasi_peminjam"] = {"aksi": "hapus", "id": p["id"]}
@@ -1101,74 +1321,461 @@ def halaman_master_anggota():
 def halaman_master_penulis():
     st.title("Data Penulis")
     if st.button("Tambah Penulis", type="primary", icon=":material/add:"):
+        st.session_state["mode_edit_penulis"] = None
         st.session_state["mode_tambah"] = "penulis"
-        
+
     if st.session_state.get("mode_tambah") == "penulis":
         with st.form("f_penulis"):
             nama = st.text_input("Nama Penulis", placeholder="Cth: Andrea Hirata")
-            if st.form_submit_button("Tambah", icon=":material/add:") and nama.strip():
-                try:
-                    db.x("INSERT INTO penulis (nama_penulis) VALUES (?)", (nama.strip(),)); st.success("Penulis berhasil ditambahkan."); st.session_state["mode_tambah"] = False; st.rerun()
-                except Exception: st.error("Penulis sudah terdaftar.")
-        if st.button("Batal", icon=":material/close:"): st.session_state["mode_tambah"] = False; st.rerun()
+            if st.form_submit_button("Tambah", icon=":material/add:"):
+                if not nama.strip():
+                    st.error("Nama penulis wajib diisi.")
+                else:
+                    try:
+                        db.x(
+                            "INSERT INTO penulis (nama_penulis) VALUES (?)",
+                            (nama.strip(),),
+                        )
+                    except sqlite3.IntegrityError:
+                        st.error("Penulis sudah terdaftar.")
+                    else:
+                        st.session_state["mode_tambah"] = False
+                        st.rerun()
+        if st.button("Batal", key="batal_tambah_penulis", icon=":material/close:"):
+            st.session_state["mode_tambah"] = False
+            st.rerun()
         st.markdown("---")
+
+    edit_id = st.session_state.get("mode_edit_penulis")
+    if edit_id is not None:
+        rows = db.q("SELECT * FROM penulis WHERE id=?", (edit_id,))
+        if not rows:
+            st.session_state["mode_edit_penulis"] = None
+            st.error("Penulis yang akan diedit tidak ditemukan.")
+        else:
+            penulis_edit = rows[0]
+            st.session_state.setdefault("edit_penulis_version", 0)
+            key = f"nama_penulis_{edit_id}_{st.session_state['edit_penulis_version']}"
+            with st.form(f"form_edit_penulis_{edit_id}"):
+                nama_edit = st.text_input(
+                    "Nama Penulis", value=penulis_edit["nama_penulis"], key=key,
+                )
+                if st.form_submit_button("Simpan Perubahan", icon=":material/save:"):
+                    if not nama_edit.strip():
+                        st.error("Nama penulis wajib diisi.")
+                    else:
+                        try:
+                            db.x(
+                                "UPDATE penulis SET nama_penulis=? WHERE id=?",
+                                (nama_edit.strip(), edit_id),
+                            )
+                        except sqlite3.IntegrityError:
+                            st.error("Nama penulis sudah terdaftar.")
+                        else:
+                            st.session_state["mode_edit_penulis"] = None
+                            flash("Perubahan data penulis berhasil disimpan.")
+                            st.rerun()
+            if st.button("Batal Edit", key="batal_edit_penulis", icon=":material/close:"):
+                st.session_state["mode_edit_penulis"] = None
+                st.rerun()
+            st.markdown("---")
+
+    st.session_state.setdefault("pn_search_query", "")
+    search_col, button_col = st.columns([5, 1])
+    search_col.text_input(
+        "Cari penulis", placeholder="Cari nama penulis...",
+        key="pn_search_input", label_visibility="collapsed",
+    )
+    if button_col.button("Cari", key="pn_search_button", icon=":material/search:"):
+        st.session_state["pn_search_query"] = st.session_state["pn_search_input"].strip()
 
     c1, c2 = st.columns([5, 2])
     c1.markdown("**Nama Penulis**")
     c1.selectbox("Urut Nama", ["A-Z", "Z-A"], key="pn_sort", label_visibility="collapsed")
     c2.markdown("**Aksi**")
-    
+
     sql = "SELECT p.*, (SELECT COUNT(*) FROM buku b WHERE b.id_penulis=p.id) as jml_buku FROM penulis p"
-    if st.session_state["pn_sort"] == "A-Z": sql += " ORDER BY p.nama_penulis ASC"
-    else: sql += " ORDER BY p.nama_penulis DESC"
-    
-    data = db.q(sql)
-    for p in data:
+    params = []
+    if st.session_state["pn_search_query"]:
+        sql += " WHERE p.nama_penulis LIKE ?"
+        params.append(f"%{st.session_state['pn_search_query']}%")
+    if st.session_state["pn_sort"] == "A-Z":
+        sql += " ORDER BY p.nama_penulis ASC"
+    else:
+        sql += " ORDER BY p.nama_penulis DESC"
+
+    for p in db.q(sql, params):
         c1, c2 = st.columns([5, 2])
-        c1.write(p['nama_penulis'])
+        c1.write(p["nama_penulis"])
         with c2:
             col1, col2 = st.columns(2)
             if col1.button("Edit", key=f"epn_{p['id']}", icon=":material/edit:"):
-                st.session_state["mode_tambah"] = "penulis"
+                st.session_state["mode_tambah"] = False
+                st.session_state["mode_edit_penulis"] = p["id"]
+                st.session_state["edit_penulis_version"] = (
+                    st.session_state.get("edit_penulis_version", 0) + 1
+                )
+                st.rerun()
             if col2.button("Hapus", key=f"hpn_{p['id']}", icon=":material/delete:"):
-                if p['jml_buku'] > 0: st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
-                else: db.x("DELETE FROM penulis WHERE id=?", (p["id"],)); st.success("Data penulis berhasil dihapus."); st.rerun()
+                if p["jml_buku"] > 0:
+                    st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
+                else:
+                    db.x("DELETE FROM penulis WHERE id=?", (p["id"],))
+                    flash("Data penulis berhasil dihapus.")
+                    st.rerun()
+
 
 def halaman_master_penerbit():
     st.title("Data Penerbit")
     if st.button("Tambah Penerbit", type="primary", icon=":material/add:"):
+        st.session_state["mode_edit_penerbit"] = None
         st.session_state["mode_tambah"] = "penerbit"
-        
+
     if st.session_state.get("mode_tambah") == "penerbit":
         with st.form("f_penerbit"):
             nama = st.text_input("Nama Penerbit", placeholder="Cth: Gramedia")
-            if st.form_submit_button("Tambah", icon=":material/add:") and nama.strip():
-                try:
-                    db.x("INSERT INTO penerbit (nama_penerbit) VALUES (?)", (nama.strip(),)); st.success("Penerbit berhasil ditambahkan."); st.session_state["mode_tambah"] = False; st.rerun()
-                except Exception: st.error("Penerbit sudah terdaftar.")
-        if st.button("Batal", icon=":material/close:"): st.session_state["mode_tambah"] = False; st.rerun()
+            if st.form_submit_button("Tambah", icon=":material/add:"):
+                if not nama.strip():
+                    st.error("Nama penerbit wajib diisi.")
+                else:
+                    try:
+                        db.x(
+                            "INSERT INTO penerbit (nama_penerbit) VALUES (?)",
+                            (nama.strip(),),
+                        )
+                    except sqlite3.IntegrityError:
+                        st.error("Penerbit sudah terdaftar.")
+                    else:
+                        st.session_state["mode_tambah"] = False
+                        st.rerun()
+        if st.button("Batal", key="batal_tambah_penerbit", icon=":material/close:"):
+            st.session_state["mode_tambah"] = False
+            st.rerun()
         st.markdown("---")
+
+    edit_id = st.session_state.get("mode_edit_penerbit")
+    if edit_id is not None:
+        rows = db.q("SELECT * FROM penerbit WHERE id=?", (edit_id,))
+        if not rows:
+            st.session_state["mode_edit_penerbit"] = None
+            st.error("Penerbit yang akan diedit tidak ditemukan.")
+        else:
+            penerbit_edit = rows[0]
+            st.session_state.setdefault("edit_penerbit_version", 0)
+            key = f"nama_penerbit_{edit_id}_{st.session_state['edit_penerbit_version']}"
+            with st.form(f"form_edit_penerbit_{edit_id}"):
+                nama_edit = st.text_input(
+                    "Nama Penerbit", value=penerbit_edit["nama_penerbit"], key=key,
+                )
+                if st.form_submit_button("Simpan Perubahan", icon=":material/save:"):
+                    if not nama_edit.strip():
+                        st.error("Nama penerbit wajib diisi.")
+                    else:
+                        try:
+                            db.x(
+                                "UPDATE penerbit SET nama_penerbit=? WHERE id=?",
+                                (nama_edit.strip(), edit_id),
+                            )
+                        except sqlite3.IntegrityError:
+                            st.error("Nama penerbit sudah terdaftar.")
+                        else:
+                            st.session_state["mode_edit_penerbit"] = None
+                            flash("Perubahan data penerbit berhasil disimpan.")
+                            st.rerun()
+            if st.button("Batal Edit", key="batal_edit_penerbit", icon=":material/close:"):
+                st.session_state["mode_edit_penerbit"] = None
+                st.rerun()
+            st.markdown("---")
+
+    st.session_state.setdefault("pt_search_query", "")
+    search_col, button_col = st.columns([5, 1])
+    search_col.text_input(
+        "Cari penerbit", placeholder="Cari nama penerbit...",
+        key="pt_search_input", label_visibility="collapsed",
+    )
+    if button_col.button("Cari", key="pt_search_button", icon=":material/search:"):
+        st.session_state["pt_search_query"] = st.session_state["pt_search_input"].strip()
 
     c1, c2 = st.columns([5, 2])
     c1.markdown("**Nama Penerbit**")
     c1.selectbox("Urut Nama", ["A-Z", "Z-A"], key="pt_sort", label_visibility="collapsed")
     c2.markdown("**Aksi**")
-    
+
     sql = "SELECT pt.*, (SELECT COUNT(*) FROM buku b WHERE b.id_penerbit=pt.id) as jml_buku FROM penerbit pt"
-    if st.session_state["pt_sort"] == "A-Z": sql += " ORDER BY pt.nama_penerbit ASC"
-    else: sql += " ORDER BY pt.nama_penerbit DESC"
-    
-    data = db.q(sql)
-    for p in data:
+    params = []
+    if st.session_state["pt_search_query"]:
+        sql += " WHERE pt.nama_penerbit LIKE ?"
+        params.append(f"%{st.session_state['pt_search_query']}%")
+    if st.session_state["pt_sort"] == "A-Z":
+        sql += " ORDER BY pt.nama_penerbit ASC"
+    else:
+        sql += " ORDER BY pt.nama_penerbit DESC"
+
+    for p in db.q(sql, params):
         c1, c2 = st.columns([5, 2])
-        c1.write(p['nama_penerbit'])
+        c1.write(p["nama_penerbit"])
         with c2:
             col1, col2 = st.columns(2)
             if col1.button("Edit", key=f"ept_{p['id']}", icon=":material/edit:"):
-                st.session_state["mode_tambah"] = "penerbit"
+                st.session_state["mode_tambah"] = False
+                st.session_state["mode_edit_penerbit"] = p["id"]
+                st.session_state["edit_penerbit_version"] = (
+                    st.session_state.get("edit_penerbit_version", 0) + 1
+                )
+                st.rerun()
             if col2.button("Hapus", key=f"hpt_{p['id']}", icon=":material/delete:"):
-                if p['jml_buku'] > 0: st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
-                else: db.x("DELETE FROM penerbit WHERE id=?", (p["id"],)); st.success("Data penerbit berhasil dihapus."); st.rerun()
+                if p["jml_buku"] > 0:
+                    st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
+                else:
+                    db.x("DELETE FROM penerbit WHERE id=?", (p["id"],))
+                    flash("Data penerbit berhasil dihapus.")
+                    st.rerun()
+
+
+def halaman_master_kategori():
+    st.title("Data Kategori Buku")
+    if st.button("Tambah Kategori", type="primary", icon=":material/add:"):
+        st.session_state["mode_edit_kategori"] = None
+        st.session_state["mode_tambah"] = "kategori"
+
+    if st.session_state.get("mode_tambah") == "kategori":
+        with st.form("form_tambah_kategori"):
+            nama = st.text_input("Nama Kategori", placeholder="Cth: Sains Populer")
+            if st.form_submit_button("Tambah", icon=":material/add:"):
+                if not nama.strip():
+                    st.error("Nama kategori wajib diisi.")
+                else:
+                    try:
+                        db.tambah_kategori_buku(nama)
+                    except sqlite3.IntegrityError:
+                        st.error("Kategori tersebut sudah terdaftar.")
+                    except ValueError as error:
+                        st.error(str(error))
+                    else:
+                        st.session_state["mode_tambah"] = False
+                        st.rerun()
+        if st.button("Batal", key="batal_tambah_kategori", icon=":material/close:"):
+            st.session_state["mode_tambah"] = False
+            st.rerun()
+        st.markdown("---")
+
+    edit_id = st.session_state.get("mode_edit_kategori")
+    if edit_id is not None:
+        rows = db.q("SELECT * FROM kategori_buku WHERE id=?", (edit_id,))
+        if not rows:
+            st.session_state["mode_edit_kategori"] = None
+            st.error("Kategori yang akan diedit tidak ditemukan.")
+        else:
+            kategori_edit = rows[0]
+            st.session_state.setdefault("edit_kategori_version", 0)
+            key = f"nama_kategori_{edit_id}_{st.session_state['edit_kategori_version']}"
+            with st.form(f"form_edit_kategori_{edit_id}"):
+                nama_edit = st.text_input(
+                    "Nama Kategori", value=kategori_edit["nama_kategori"], key=key,
+                )
+                st.caption(f"Kode kategori buku: {kategori_edit['kode']}")
+                if st.form_submit_button("Simpan Perubahan", icon=":material/save:"):
+                    if not nama_edit.strip():
+                        st.error("Nama kategori wajib diisi.")
+                    else:
+                        try:
+                            db.ubah_kategori_buku(edit_id, nama_edit)
+                        except sqlite3.IntegrityError:
+                            st.error("Nama kategori tersebut sudah digunakan.")
+                        except ValueError as error:
+                            st.error(str(error))
+                        else:
+                            st.session_state["mode_edit_kategori"] = None
+                            flash("Perubahan kategori berhasil disimpan.")
+                            st.rerun()
+            if st.button("Batal Edit", key="batal_edit_kategori", icon=":material/close:"):
+                st.session_state["mode_edit_kategori"] = None
+                st.rerun()
+        st.markdown("---")
+
+    st.session_state.setdefault("kategori_search_query", "")
+    search_col, button_col = st.columns([5, 1])
+    search_col.text_input(
+        "Cari kategori", placeholder="Cari nama atau kode kategori...",
+        key="kategori_search_input", label_visibility="collapsed",
+    )
+    if button_col.button(
+        "Cari", key="kategori_search_button", icon=":material/search:",
+    ):
+        st.session_state["kategori_search_query"] = (
+            st.session_state["kategori_search_input"].strip()
+        )
+
+    sql = """SELECT k.*, (SELECT COUNT(*) FROM buku b
+                           WHERE b.kategori=k.nama_kategori) AS jml_buku
+             FROM kategori_buku k"""
+    params = []
+    if st.session_state["kategori_search_query"]:
+        sql += " WHERE k.nama_kategori LIKE ? OR k.kode LIKE ?"
+        pattern = f"%{st.session_state['kategori_search_query']}%"
+        params.extend((pattern, pattern))
+    sql += " ORDER BY k.nama_kategori"
+    kategori = db.q(sql, params)
+    header = st.columns([4, 1.5, 1.5, 1.8])
+    for col, label in zip(header, ("Nama Kategori", "Kode", "Jumlah Buku", "Aksi")):
+        col.markdown(f"**{label}**")
+    for item in kategori:
+        row = st.columns([4, 1.5, 1.5, 1.8])
+        row[0].write(item["nama_kategori"])
+        row[1].write(item["kode"])
+        row[2].write(item["jml_buku"])
+        with row[3]:
+            edit, hapus = st.columns(2)
+            if edit.button("Edit", key=f"ekat_{item['id']}", icon=":material/edit:"):
+                st.session_state["mode_tambah"] = False
+                st.session_state["mode_edit_kategori"] = item["id"]
+                st.session_state["edit_kategori_version"] = (
+                    st.session_state.get("edit_kategori_version", 0) + 1
+                )
+                st.rerun()
+            if hapus.button("Hapus", key=f"hkat_{item['id']}", icon=":material/delete:"):
+                if item["jml_buku"]:
+                    st.error(
+                        "Kategori tidak dapat dihapus karena masih digunakan oleh buku."
+                    )
+                else:
+                    db.x("DELETE FROM kategori_buku WHERE id=?", (item["id"],))
+                    flash("Kategori berhasil dihapus.")
+                    st.rerun()
+
+
+def halaman_pengguna(pengguna):
+    if pengguna.get("role") != "admin":
+        st.error("Hanya admin yang dapat mengelola akun pengguna.")
+        return
+
+    st.title("Pengelolaan Pengguna")
+    _tampilkan_pesan_autentikasi()
+    st.caption("Akun hanya dapat dibuat oleh admin; password tidak ditampilkan kembali.")
+
+    with st.form("form_tambah_pengguna"):
+        username = st.text_input(
+            "Username", key="user_new_username",
+            help="3-32 karakter: huruf, angka, titik, garis bawah, atau tanda hubung.",
+        )
+        password = st.text_input(
+            "Password", type="password", key="user_new_password",
+            help=f"Minimal {db.PASSWORD_MIN_LENGTH} karakter.",
+        )
+        konfirmasi = st.text_input(
+            "Konfirmasi Password", type="password",
+            key="user_new_password_confirmation",
+        )
+        role = st.selectbox(
+            "Peran", ["petugas", "admin"],
+            format_func=lambda value: "Petugas" if value == "petugas" else "Admin",
+            key="user_new_role",
+        )
+        tambah = st.form_submit_button("Tambah Pengguna", type="primary")
+
+    if tambah:
+        if password != konfirmasi:
+            _pesan_autentikasi("Konfirmasi password tidak cocok.")
+        else:
+            try:
+                db.buat_pengguna(username, password, role)
+            except ValueError as error:
+                _pesan_autentikasi(str(error))
+            except sqlite3.IntegrityError:
+                _pesan_autentikasi("Username tersebut sudah digunakan.")
+            else:
+                flash("Akun pengguna berhasil dibuat.")
+        st.session_state["_clear_sensitive_keys"] = [
+            "user_new_password", "user_new_password_confirmation",
+        ]
+        st.rerun()
+
+    st.subheader("Akun Terdaftar")
+    st.caption("Password dan hash password tidak ditampilkan.")
+    header = st.columns([3, 2, 3])
+    for column, label in zip(header, ("Username", "Peran", "Dibuat")):
+        column.markdown(f"**{label}**")
+    for akun in db.daftar_pengguna():
+        row = st.columns([3, 2, 3])
+        row[0].write(akun["username"])
+        row[1].write("Admin" if akun["role"] == "admin" else "Petugas")
+        row[2].write(akun["dibuat_pada"])
+
+
+# ================= HALAMAN: LAPORAN =================
+def halaman_laporan():
+    st.title("Laporan Transaksi")
+
+    hari_ini = date.today()
+    c1, c2 = st.columns(2)
+    tanggal_mulai = c1.date_input(
+        "Tanggal Mulai",
+        value=hari_ini - timedelta(days=30),
+        key="laporan_tanggal_mulai",
+    )
+    tanggal_selesai = c2.date_input(
+        "Tanggal Selesai",
+        value=hari_ini,
+        key="laporan_tanggal_selesai",
+    )
+    if tanggal_mulai > tanggal_selesai:
+        st.error("Tanggal mulai tidak boleh lebih besar dari tanggal selesai.")
+        return
+
+    data = db.laporan_transaksi_periode(tanggal_mulai, tanggal_selesai)
+    rekap = db.rekap_transaksi(tanggal_mulai, tanggal_selesai)
+
+    st.subheader("Ringkasan")
+    ringkasan = {row["status"]: row["jumlah"] for row in rekap}
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Peminjaman Aktif", ringkasan.get("DIPINJAM", 0) + ringkasan.get("TERLAMBAT", 0))
+    c2.metric("Dikembalikan", ringkasan.get("DIKEMBALIKAN", 0))
+    c3.metric("Dibatalkan", ringkasan.get("DIBATALKAN", 0))
+    c4.metric("Total Transaksi", len(data))
+
+    st.subheader("Data Periode")
+    if not data:
+        st.info("Tidak ada transaksi pada periode yang dipilih.")
+    else:
+        df = pd.DataFrame([{
+            "Kode Transaksi": row["kode_transaksi"],
+            "Tanggal Pinjam": row["tanggal_pinjam"],
+            "NIM": row["nim"],
+            "Nama Peminjam": row["nama_peminjam"],
+            "Kode Buku": row["kode_buku"],
+            "Judul Buku": row["judul"],
+            "Tanggal Tenggat": row["tanggal_tenggat"],
+            "Tanggal Kembali": row["tanggal_kembali"] or "",
+            "Status": row["status"],
+            "Denda": row["total_denda"],
+            "Alasan Pembatalan": row["alasan_pembatalan"] or "",
+        } for row in data])
+        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.download_button(
+            "Unduh Laporan CSV",
+            data=df.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"laporan_sipinter_{tanggal_mulai}_{tanggal_selesai}.csv",
+            mime="text/csv",
+            icon=":material/download:",
+        )
+
+    st.subheader("Jejak Audit")
+    audit = db.daftar_jejak_audit()
+    if audit:
+        st.dataframe(
+            pd.DataFrame([{
+                "Waktu": row["dibuat_pada"],
+                "Pengguna": row["username"],
+                "Aksi": row["aksi"],
+                "Entitas": row["entitas"],
+                "ID Entitas": row["id_entitas"] or "",
+                "Rincian": row["rincian"] or "",
+            } for row in audit]),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("Belum ada jejak audit.")
 
 # ================= DETAIL =================
 def tampilkan_detail_transaksi(id_trx):
@@ -1202,6 +1809,39 @@ def tampilkan_detail_transaksi(id_trx):
         st.info(f"**Peminjam:** {t['nama_peminjam']}\n\n**NIM:** {t['nim']}\n\n**Kelas:** {t['kelas']}\n\n**Prodi:** {t['program_studi']}")
     with c2:
         st.success(f"**ISBN:** {t['isbn']}")
+
+    if t["status"] != "DIBATALKAN" and st.session_state["pengguna_login"]["role"] == "admin":
+        st.markdown("---")
+        st.subheader("Pembatalan Transaksi")
+        alasan = st.text_area(
+            "Alasan Pembatalan",
+            key=f"alasan_batal_{t['id']}",
+            placeholder="Tuliskan alasan pembatalan yang dapat diaudit",
+        )
+        if st.button(
+            "Batalkan Nota",
+            key=f"batal_trx_{t['id']}",
+            type="secondary",
+            icon=":material/cancel:",
+        ):
+            try:
+                db.batalkan_transaksi(
+                    t["id"],
+                    st.session_state["pengguna_login"],
+                    alasan,
+                )
+            except (ValueError, PermissionError, sqlite3.Error) as error:
+                st.error(str(error))
+            else:
+                flash(f"Transaksi {t['kode_transaksi']} dibatalkan dan tetap tersimpan.")
+                st.rerun()
+    elif t["status"] == "DIBATALKAN":
+        st.markdown("---")
+        st.warning(
+            f"Nota dibatalkan pada {t['dibatalkan_pada'] or '-'} "
+            f"oleh {t['dibatalkan_oleh_nama'] or '-'}. "
+            f"Alasan: {t['alasan_pembatalan'] or '-'}"
+        )
 
     st.markdown("---")
     st.subheader("Riwayat WhatsApp Transaksi")
@@ -1294,7 +1934,18 @@ def tampilkan_detail_buku(id_buk):
         c3.markdown(badge(t["status"]), unsafe_allow_html=True)
 
 # ================= ROUTING UTAMA =================
-render_sidebar()
+pengguna_login = st.session_state.get("pengguna_login")
+if not pengguna_login:
+    halaman_login()
+    st.stop()
+
+if st.session_state["halaman"] == "Pengguna" and pengguna_login["role"] != "admin":
+    st.session_state["halaman"] = "Dashboard"
+    flash("Hanya admin yang dapat mengelola akun pengguna.", "error")
+    st.rerun()
+
+db.refresh_status()
+render_sidebar(pengguna_login)
 tampil_flash()
 
 if st.session_state["detail_trx"]: tampilkan_detail_transaksi(st.session_state["detail_trx"])
@@ -1307,5 +1958,8 @@ elif st.session_state["halaman"] == "Buku": halaman_master_buku()
 elif st.session_state["halaman"] == "Anggota": halaman_master_anggota()
 elif st.session_state["halaman"] == "Penulis": halaman_master_penulis()
 elif st.session_state["halaman"] == "Penerbit": halaman_master_penerbit()
+elif st.session_state["halaman"] == "Kategori": halaman_master_kategori()
+elif st.session_state["halaman"] == "Pengguna": halaman_pengguna(pengguna_login)
 elif st.session_state["halaman"] == "Transaksi": halaman_transaksi()
 elif st.session_state["halaman"] == "Denda": halaman_denda()
+elif st.session_state["halaman"] == "Laporan": halaman_laporan()

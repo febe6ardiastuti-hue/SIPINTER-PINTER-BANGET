@@ -1,5 +1,7 @@
 """database.py — Skema, data statis (Excel), dan aturan bisnis SIPINTER."""
 import hashlib
+import hmac
+import secrets
 import sqlite3
 import re
 from pathlib import Path
@@ -8,6 +10,9 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 
 DB_PATH = Path(__file__).resolve().parent / "perpustakaan.db"
+PASSWORD_HASH_ITERATIONS = 600_000
+PASSWORD_MIN_LENGTH = 12
+USERNAME_PATTERN = re.compile(r"[A-Za-z0-9._-]{3,32}\Z")
 
 # ================= DATA STATIS (DARI EXCEL) =================
 DATA_JURUSAN_PRODI_KELAS = {}
@@ -23,13 +28,24 @@ KATEGORI_BUKU = {
     "Horor": "HOR", "Buku Anak": "BA", "Fiksi & Petualangan": "FP",
     "Fiksi & Pendidikan": "FPe", "Fiksi Anak & Keluarga": "FAK"
 }
+KATEGORI_BUKU_DEFAULT = KATEGORI_BUKU.copy()
 
 SKEMA = """
 PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS kategori_buku (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nama_kategori TEXT NOT NULL UNIQUE,
+    kode TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS penulis (
     id INTEGER PRIMARY KEY AUTOINCREMENT, nama_penulis TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS penerbit (
     id INTEGER PRIMARY KEY AUTOINCREMENT, nama_penerbit TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS pengguna (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('admin','petugas')),
+    dibuat_pada TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS buku (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kode_buku TEXT NOT NULL UNIQUE, isbn TEXT NOT NULL, judul TEXT NOT NULL,
@@ -69,6 +85,16 @@ CREATE TABLE IF NOT EXISTS master_buku_ref (
     kode_sumber TEXT PRIMARY KEY,
     id_buku INTEGER NOT NULL UNIQUE,
     FOREIGN KEY (id_buku) REFERENCES buku(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS jejak_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id_pengguna INTEGER,
+    username TEXT NOT NULL,
+    aksi TEXT NOT NULL,
+    entitas TEXT NOT NULL,
+    id_entitas INTEGER,
+    rincian TEXT,
+    dibuat_pada TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (id_pengguna) REFERENCES pengguna(id));
 """
 
 def koneksi():
@@ -81,7 +107,9 @@ def inisialisasi():
     conn = koneksi()
     try:
         conn.executescript(SKEMA)
+        _migrasi_transaksi_audit(conn)
         _migrasi_indeks_isbn(conn)
+        _sinkronkan_master_kategori(conn)
         _sinkronisasi_master_excel(conn)
         _sinkronkan_kode_kategori_buku(conn)
         conn.execute(
@@ -89,6 +117,120 @@ def inisialisasi():
             "WHERE status='DIKEMBALIKAN'"
         )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def _migrasi_transaksi_audit(conn):
+    kolom = {row["name"] for row in conn.execute("PRAGMA table_info(transaksi)").fetchall()}
+    migrasi = {
+        "dibuat_oleh": "INTEGER",
+        "dibuat_oleh_nama": "TEXT",
+        "dibatalkan_oleh": "INTEGER",
+        "dibatalkan_oleh_nama": "TEXT",
+        "dibatalkan_pada": "TEXT",
+        "alasan_pembatalan": "TEXT",
+    }
+    for nama, tipe in migrasi.items():
+        if nama not in kolom:
+            conn.execute(f"ALTER TABLE transaksi ADD COLUMN {nama} {tipe}")
+
+    conn.execute(
+        "UPDATE transaksi SET status='DIBATALKAN' "
+        "WHERE status IN ('BATAL','DIBATALKAN','CANCELED','CANCELLED')"
+    )
+
+
+def _kode_kategori_dari_nama(nama, kode_terpakai):
+    kata = re.findall(r"[A-Z0-9]+", nama.upper())
+    if not kata:
+        raise ValueError("Nama kategori harus mengandung huruf atau angka.")
+    dasar = "".join(bagian[0] for bagian in kata)[:3]
+    if len(kata) == 1:
+        dasar = kata[0][:3]
+    kode = dasar
+    nomor = 2
+    while kode in kode_terpakai:
+        kode = f"{dasar}{nomor}"
+        nomor += 1
+    return kode
+
+
+def _sinkronkan_master_kategori(conn):
+    jumlah = conn.execute("SELECT COUNT(*) FROM kategori_buku").fetchone()[0]
+    if jumlah == 0:
+        conn.executemany(
+            "INSERT INTO kategori_buku (nama_kategori,kode) VALUES (?,?)",
+            KATEGORI_BUKU_DEFAULT.items(),
+        )
+
+    kode_terpakai = {
+        row["kode"]
+        for row in conn.execute("SELECT kode FROM kategori_buku").fetchall()
+    }
+    for row in conn.execute("SELECT DISTINCT kategori FROM buku").fetchall():
+        nama = row["kategori"]
+        if not conn.execute(
+            "SELECT 1 FROM kategori_buku WHERE nama_kategori=?", (nama,)
+        ).fetchone():
+            conn.execute(
+                "INSERT INTO kategori_buku (nama_kategori,kode) VALUES (?,?)",
+                (nama, _kode_kategori_dari_nama(nama, kode_terpakai)),
+            )
+            kode_terpakai.add(
+                conn.execute(
+                    "SELECT kode FROM kategori_buku WHERE nama_kategori=?", (nama,)
+                ).fetchone()["kode"]
+            )
+
+    KATEGORI_BUKU.clear()
+    KATEGORI_BUKU.update({
+        row["nama_kategori"]: row["kode"]
+        for row in conn.execute(
+            "SELECT nama_kategori,kode FROM kategori_buku ORDER BY nama_kategori"
+        ).fetchall()
+    })
+
+
+def kode_kategori_baru(nama):
+    return _kode_kategori_dari_nama(nama, set(KATEGORI_BUKU.values()))
+
+
+def tambah_kategori_buku(nama):
+    nama = nama.strip()
+    if not nama:
+        raise ValueError("Nama kategori wajib diisi.")
+    kode = kode_kategori_baru(nama)
+    return x(
+        "INSERT INTO kategori_buku (nama_kategori,kode) VALUES (?,?)",
+        (nama, kode),
+    )
+
+
+def ubah_kategori_buku(id_kategori, nama):
+    nama = nama.strip()
+    if not nama:
+        raise ValueError("Nama kategori wajib diisi.")
+    conn = koneksi()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        kategori = conn.execute(
+            "SELECT nama_kategori FROM kategori_buku WHERE id=?", (id_kategori,)
+        ).fetchone()
+        if not kategori:
+            raise ValueError("Kategori tidak ditemukan.")
+        conn.execute(
+            "UPDATE kategori_buku SET nama_kategori=? WHERE id=?",
+            (nama, id_kategori),
+        )
+        conn.execute(
+            "UPDATE buku SET kategori=? WHERE kategori=?",
+            (nama, kategori["nama_kategori"]),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -444,6 +586,274 @@ def q(sql, params=()):
     conn.close()
     return rows
 
+
+def _validasi_username(username):
+    if not isinstance(username, str) or not USERNAME_PATTERN.fullmatch(username.strip()):
+        raise ValueError(
+            "Username harus 3-32 karakter: huruf, angka, titik, garis bawah, atau tanda hubung."
+        )
+    return username.strip()
+
+
+def hash_password(password):
+    if not isinstance(password, str) or len(password) < PASSWORD_MIN_LENGTH:
+        raise ValueError(
+            f"Password harus terdiri dari minimal {PASSWORD_MIN_LENGTH} karakter."
+        )
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PASSWORD_HASH_ITERATIONS,
+    )
+    return (
+        f"pbkdf2_sha256${PASSWORD_HASH_ITERATIONS}"
+        f"${salt.hex()}${digest.hex()}"
+    )
+
+
+def verify_password(password, encoded_hash):
+    if not isinstance(password, str) or not isinstance(encoded_hash, str):
+        return False
+    try:
+        algorithm, rounds_text, salt_hex, digest_hex = encoded_hash.split("$")
+        rounds = int(rounds_text)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except (ValueError, TypeError):
+        return False
+    if (
+        algorithm != "pbkdf2_sha256"
+        or not 100_000 <= rounds <= 2_000_000
+        or len(salt) != 16
+        or len(expected) != 32
+    ):
+        return False
+    actual = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, rounds,
+    )
+    return hmac.compare_digest(actual, expected)
+
+
+def _buat_pengguna(username, password, role, admin_awal=False):
+    username = _validasi_username(username)
+    password_hash = hash_password(password)
+    if role not in ("admin", "petugas"):
+        raise ValueError("Peran pengguna tidak valid.")
+
+    conn = koneksi()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if admin_awal and conn.execute(
+            "SELECT 1 FROM pengguna LIMIT 1"
+        ).fetchone():
+            raise ValueError("Admin awal sudah dibuat. Silakan masuk dengan akun yang ada.")
+        cur = conn.execute(
+            """INSERT INTO pengguna (username,password_hash,role)
+               VALUES (?,?,?)""",
+            (username, password_hash, role),
+        )
+        conn.commit()
+        return {"id": cur.lastrowid, "username": username, "role": role}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def buat_admin_awal(username, password):
+    return _buat_pengguna(username, password, "admin", admin_awal=True)
+
+
+def buat_pengguna(username, password, role):
+    return _buat_pengguna(username, password, role)
+
+
+def autentikasi_pengguna(username, password):
+    if not isinstance(username, str) or not isinstance(password, str):
+        return None
+    username = username.strip()
+    if not username:
+        return None
+    rows = q(
+        """SELECT id,username,password_hash,role FROM pengguna
+           WHERE username=? COLLATE NOCASE""",
+        (username,),
+    )
+    if not rows or not verify_password(password, rows[0]["password_hash"]):
+        return None
+    return {
+        "id": rows[0]["id"],
+        "username": rows[0]["username"],
+        "role": rows[0]["role"],
+    }
+
+
+def jumlah_pengguna():
+    return q("SELECT COUNT(*) AS jumlah FROM pengguna")[0]["jumlah"]
+
+
+def daftar_pengguna():
+    return q(
+        "SELECT id,username,role,dibuat_pada FROM pengguna ORDER BY username"
+    )
+
+
+def ubah_password(id_pengguna, password_lama, password_baru):
+    pengguna = q(
+        "SELECT id,username,password_hash FROM pengguna WHERE id=?",
+        (id_pengguna,),
+    )
+    if not pengguna:
+        raise ValueError("Pengguna tidak ditemukan.")
+    if not verify_password(password_lama, pengguna[0]["password_hash"]):
+        raise ValueError("Password lama tidak sesuai.")
+    hash_baru = hash_password(password_baru)
+    conn = koneksi()
+    try:
+        conn.execute(
+            "UPDATE pengguna SET password_hash=? WHERE id=?",
+            (hash_baru, id_pengguna),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    catat_jejak_audit(
+        id_pengguna, pengguna[0]["username"], "UBAH_PASSWORD",
+        "pengguna", id_pengguna, "Password pengguna diperbarui.",
+    )
+    return True
+
+
+def catat_jejak_audit(id_pengguna, username, aksi, entitas, id_entitas=None, rincian=""):
+    return x(
+        """INSERT INTO jejak_audit
+           (id_pengguna,username,aksi,entitas,id_entitas,rincian,dibuat_pada)
+           VALUES (?,?,?,?,?,?,?)""",
+        (
+            id_pengguna,
+            username or "sistem",
+            aksi,
+            entitas,
+            id_entitas,
+            rincian,
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        ),
+    )
+
+
+def daftar_jejak_audit(limit=500):
+    return q(
+        """SELECT * FROM jejak_audit
+           ORDER BY id DESC LIMIT ?""",
+        (limit,),
+    )
+
+
+def batalkan_transaksi(id_transaksi, actor=None, alasan=""):
+    if not isinstance(actor, dict):
+        raise PermissionError("Pengguna yang melakukan pembatalan tidak diketahui.")
+    if actor.get("role") != "admin":
+        raise PermissionError("Hanya admin yang dapat membatalkan transaksi.")
+    alasan = str(alasan or "").strip()
+    if not alasan:
+        raise ValueError("Alasan pembatalan wajib diisi.")
+
+    conn = koneksi()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        transaksi = conn.execute(
+            "SELECT * FROM transaksi WHERE id=?",
+            (id_transaksi,),
+        ).fetchone()
+        if not transaksi:
+            raise ValueError("Transaksi tidak ditemukan.")
+        if transaksi["status"] == "DIBATALKAN":
+            raise ValueError("Transaksi sudah dibatalkan.")
+        if transaksi["status"] not in ("DIPINJAM", "TERLAMBAT", "DIKEMBALIKAN"):
+            raise ValueError("Status transaksi tidak dapat dibatalkan.")
+
+        if transaksi["status"] in ("DIPINJAM", "TERLAMBAT"):
+            cur = conn.execute(
+                "UPDATE buku SET stok_tersedia=stok_tersedia+1 "
+                "WHERE id=? AND stok_tersedia<stok_total",
+                (transaksi["id_buku"],),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("Stok buku tidak dapat dipulihkan.")
+        conn.execute(
+            """UPDATE transaksi SET status='DIBATALKAN',
+               dibatalkan_oleh=?, dibatalkan_oleh_nama=?,
+               dibatalkan_pada=?, alasan_pembatalan=?,
+               hari_terlambat=0, total_denda=0, denda_lunas=0
+               WHERE id=?""",
+            (
+                actor.get("id"),
+                actor.get("username"),
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                alasan,
+                id_transaksi,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    catat_jejak_audit(
+        actor.get("id"),
+        actor.get("username"),
+        "BATALKAN_TRANSAKSI",
+        "transaksi",
+        id_transaksi,
+        alasan,
+    )
+    return True
+
+
+# Alias Bahasa Inggris untuk integrasi dan pengujian API.
+cancel_transaction = batalkan_transaksi
+
+
+def rekap_transaksi(tanggal_mulai=None, tanggal_selesai=None):
+    params = []
+    filter_tanggal = ""
+    if tanggal_mulai:
+        filter_tanggal += " AND t.tanggal_pinjam >= ?"
+        params.append(str(tanggal_mulai))
+    if tanggal_selesai:
+        filter_tanggal += " AND t.tanggal_pinjam <= ?"
+        params.append(str(tanggal_selesai))
+
+    baris = q(
+        f"""SELECT t.status, COUNT(*) AS jumlah,
+                   COALESCE(SUM(t.total_denda),0) AS total_denda
+            FROM transaksi t
+            WHERE 1=1 {filter_tanggal}
+            GROUP BY t.status
+            ORDER BY t.status""",
+        params,
+    )
+    return baris
+
+
+def laporan_transaksi_periode(tanggal_mulai, tanggal_selesai):
+    return q(
+        """SELECT t.*, p.nama AS nama_peminjam, p.nim,
+                  b.kode_buku, b.judul
+           FROM transaksi t
+           JOIN peminjam p ON p.id=t.id_peminjam
+           JOIN buku b ON b.id=t.id_buku
+           WHERE t.tanggal_pinjam BETWEEN ? AND ?
+           ORDER BY t.tanggal_pinjam DESC, t.id DESC""",
+        (str(tanggal_mulai), str(tanggal_selesai)),
+    )
+
+
 def x(sql, params=()):
     conn = koneksi()
     cur = conn.execute(sql, params)
@@ -455,7 +865,7 @@ def x(sql, params=()):
 def pengaturan():
     return q("SELECT * FROM pengaturan WHERE id=1")[0]
 
-def proses_peminjaman(id_peminjam, id_buku, no_whatsapp, hari_ini):
+def proses_peminjaman(id_peminjam, id_buku, no_whatsapp, hari_ini, actor=None):
     conn = koneksi()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -491,8 +901,14 @@ def proses_peminjaman(id_peminjam, id_buku, no_whatsapp, hari_ini):
         kode = f"{prefix}{urut:03d}"
         cur = conn.execute(
             """INSERT INTO transaksi (kode_transaksi,id_peminjam,id_buku,
-               tanggal_pinjam,tanggal_tenggat,status) VALUES (?,?,?,?,?,?)""",
-            (kode, id_peminjam, id_buku, str(hari_ini), str(tenggat), "DIPINJAM"),
+               tanggal_pinjam,tanggal_tenggat,status,dibuat_oleh,dibuat_oleh_nama)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                kode, id_peminjam, id_buku, str(hari_ini), str(tenggat),
+                "DIPINJAM",
+                actor.get("id") if actor else None,
+                actor.get("username") if actor else "sistem",
+            ),
         )
         cur_id = cur.lastrowid
         stok = conn.execute(
@@ -506,6 +922,12 @@ def proses_peminjaman(id_peminjam, id_buku, no_whatsapp, hari_ini):
             (no_whatsapp, id_peminjam),
         )
         conn.commit()
+        if actor:
+            catat_jejak_audit(
+                actor.get("id"), actor.get("username"),
+                "BUAT_TRANSAKSI", "transaksi", cur_id,
+                f"Peminjaman {kode}",
+            )
         return cur_id, kode, tenggat
     except Exception:
         conn.rollback()
@@ -513,7 +935,7 @@ def proses_peminjaman(id_peminjam, id_buku, no_whatsapp, hari_ini):
     finally:
         conn.close()
 
-def proses_pengembalian(id_transaksi, hari_ini):
+def proses_pengembalian(id_transaksi, hari_ini, actor=None):
     conn = koneksi()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -544,6 +966,12 @@ def proses_pengembalian(id_transaksi, hari_ini):
             (transaksi["buku_id"],),
         )
         conn.commit()
+        if actor:
+            catat_jejak_audit(
+                actor.get("id"), actor.get("username"),
+                "BUAT_PENGEMBALIAN", "transaksi", id_transaksi,
+                f"Pengembalian transaksi {transaksi['kode_transaksi']}",
+            )
         return hari_terlambat, total_denda
     except Exception:
         conn.rollback()
@@ -552,7 +980,7 @@ def proses_pengembalian(id_transaksi, hari_ini):
         conn.close()
 
 def validasi_nim(nim):
-    return isinstance(nim, str) and re.fullmatch(r"[0-9]+", nim) is not None
+    return isinstance(nim, str) and re.fullmatch(r"[0-9]{8}", nim) is not None
 
 def validasi_wa(nomor):
     return isinstance(nomor, str) and re.fullmatch(r"62[0-9]{8,13}", nomor) is not None
