@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 perpustakaan.db
+data/
 .venv/
 venv/
 .vscode/

@@ -1,4 +1,4 @@
-"""database.py — Skema, data statis (Excel), dan aturan bisnis SIPINTER."""
+"""database.py — Skema, data statis (master), dan aturan bisnis SIPINTER."""
 import hashlib
 import hmac
 import random
@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from datetime import date, datetime, timedelta
 
-import pandas as pd
+from master_data import BUKU_MASTER, PEMINJAM_MASTER
 
 DB_PATH = Path(__file__).resolve().parent / "perpustakaan.db"
 PASSWORD_HASH_ITERATIONS = 600_000
@@ -17,8 +17,15 @@ PASSWORD_MIN_LENGTH = 12
 SESSION_TIMEOUT_SECONDS = 30 * 60
 USERNAME_PATTERN = re.compile(r"[A-Za-z0-9._-]{3,32}\Z")
 
-# ================= DATA STATIS (DARI EXCEL) =================
-DATA_JURUSAN_PRODI_KELAS = {}
+# ================= DATA STATIS (MASTER BAWAAN) =================
+DATA_JURUSAN_PRODI_KELAS = {
+    jurusan: sorted({
+        (row["program_studi"], row["kelas"])
+        for row in PEMINJAM_MASTER
+        if row["jurusan"] == jurusan
+    })
+    for jurusan in sorted({row["jurusan"] for row in PEMINJAM_MASTER})
+}
 
 KATEGORI_BUKU = {
     "Fiksi & Fantasi": "FF", "Fiksi & Romansa": "FR", "Sastra Indonesia": "SI",
@@ -125,7 +132,7 @@ def inisialisasi():
         _reset_autentikasi_lama(conn)
         _migrasi_indeks_isbn(conn)
         _sinkronkan_master_kategori(conn)
-        _sinkronisasi_master_excel(conn)
+        _muat_master_data(conn)
         _sinkronkan_kode_kategori_buku(conn)
         conn.execute(
             "UPDATE transaksi SET denda_lunas=1 "
@@ -334,262 +341,60 @@ def _migrasi_indeks_isbn(conn):
         conn.execute("PRAGMA foreign_keys=ON")
 
 
-def _file_excel(nama_dasar):
-    root = Path(__file__).resolve().parent
-    files = [
-        path
-        for folder in (root / "data", root)
-        if folder.exists()
-        for path in folder.glob("*.xlsx")
-        if path.stem.casefold().startswith(nama_dasar.casefold())
-    ]
-    if not files:
-        raise FileNotFoundError(
-            f"File Excel '{nama_dasar}.xlsx' tidak ditemukan di folder project atau data."
-        )
-    return min(
-        files,
-        key=lambda path: (
-            0 if path.stem.casefold() == nama_dasar.casefold() else 1,
-            path.name.casefold(),
-        ),
-    )
-
-
-def _baca_excel(path, sheet_name=0, header=0, wajib=()):
-    frame = pd.read_excel(
-        path, sheet_name=sheet_name, header=header, dtype=str, keep_default_na=False,
-    )
-    frame.columns = [str(column).strip() for column in frame.columns]
-    missing = sorted(set(wajib) - set(frame.columns))
-    if missing:
-        raise ValueError(
-            f"Kolom wajib tidak ditemukan pada '{path.name}': {', '.join(missing)}."
-        )
-    return frame
-
-
-def _teks_excel(value):
-    return str(value).strip()
-
-
-def _angka_excel(value, kolom, baris):
-    try:
-        return int(float(_teks_excel(value)))
-    except (TypeError, ValueError):
-        raise ValueError(
-            f"Nilai '{kolom}' pada baris {baris} harus berupa angka."
-        ) from None
-
-
-def _sinkronisasi_master_excel(conn):
-    file_buku = _file_excel("Daftar 50 Buku")
-    file_peminjam = _file_excel("Daftar nama kelas")
-    buku = _baca_excel(
-        file_buku,
-        header=1,
-        wajib=("ID Buku", "Kategori", "Judul", "Pengarang", "Penerbit", "ISBN",
-               "Total Buku", "Tersedia"),
-    )
-    peminjam = _baca_excel(
-        file_peminjam,
-        sheet_name="Data Peminjam",
-        wajib=("NIM", "Nama", "Kelas", "Program Studi", "Jurusan"),
-    )
-
-    checksum_buku = hashlib.sha256(file_buku.read_bytes()).hexdigest()
-    checksum_peminjam = hashlib.sha256(file_peminjam.read_bytes()).hexdigest()
-    last_buku = conn.execute(
-        "SELECT checksum FROM master_data_sync WHERE sumber='buku'"
-    ).fetchone()
-    last_peminjam = conn.execute(
-        "SELECT checksum FROM master_data_sync WHERE sumber='peminjam'"
-    ).fetchone()
-    buku_berubah = not last_buku or last_buku["checksum"] != checksum_buku
-    if not buku_berubah:
-        buku_berubah = any(
-            not conn.execute(
-                "SELECT 1 FROM master_buku_ref WHERE kode_sumber=?",
-                (_teks_excel(value),),
-            ).fetchone()
-            for value in buku["ID Buku"]
-            if _teks_excel(value)
-        )
-    peminjam_berubah = (
-        not last_peminjam or last_peminjam["checksum"] != checksum_peminjam
-    )
-    for row in peminjam.to_dict("records"):
-        nim = _teks_excel(row["NIM"])
-        existing = conn.execute(
-            """SELECT nama, program_studi, jurusan, kelas
-               FROM peminjam WHERE nim=?""",
-            (nim,),
+def _muat_master_data(conn):
+    """Isi master buku & anggota bawaan (embedded) tanpa file Excel."""
+    for data in BUKU_MASTER:
+        kode = data["kode"]
+        mapped = conn.execute(
+            "SELECT 1 FROM master_buku_ref WHERE kode_sumber=?", (kode,)
         ).fetchone()
-        if not existing or (
-            existing["nama"] != _teks_excel(row["Nama"])
-            or existing["program_studi"] != _teks_excel(row["Program Studi"])
-            or existing["jurusan"] != _teks_excel(row["Jurusan"])
-            or existing["kelas"] != _teks_excel(row["Kelas"])
-        ):
-            peminjam_berubah = True
-            break
-
-    global DATA_JURUSAN_PRODI_KELAS
-    data_jurusan = {}
-    for row in peminjam.to_dict("records"):
-        jurusan = _teks_excel(row["Jurusan"])
-        prodi = _teks_excel(row["Program Studi"])
-        kelas = _teks_excel(row["Kelas"])
-        if jurusan and prodi and kelas:
-            data_jurusan.setdefault(jurusan, set()).add((prodi, kelas))
-    DATA_JURUSAN_PRODI_KELAS = {
-        jurusan: sorted(daftar)
-        for jurusan, daftar in sorted(data_jurusan.items())
-    }
-
-    if not buku_berubah and not peminjam_berubah:
-        return
-
-    conn.execute("SAVEPOINT sinkronisasi_master_excel")
-    try:
-        if buku_berubah:
-            for baris, row in enumerate(buku.to_dict("records"), start=3):
-                kode_sumber = _teks_excel(row["ID Buku"])
-                judul = _teks_excel(row["Judul"])
-                kategori = _teks_excel(row["Kategori"])
-                penulis = _teks_excel(row["Pengarang"])
-                penerbit = _teks_excel(row["Penerbit"])
-                isbn = _teks_excel(row["ISBN"])
-                if not any((kode_sumber, judul, kategori, penulis, penerbit, isbn)):
-                    continue
-                if not all((kode_sumber, judul, kategori, penulis, penerbit, isbn)):
-                    raise ValueError(
-                        f"Data buku pada baris {baris} belum lengkap."
-                    )
-                if kategori not in KATEGORI_BUKU:
-                    raise ValueError(
-                        f"Kategori '{kategori}' pada baris {baris} belum terdaftar."
-                    )
-                total = _angka_excel(row["Total Buku"], "Total Buku", baris)
-                tersedia = _angka_excel(row["Tersedia"], "Tersedia", baris)
-                if total < 0 or tersedia < 0 or tersedia > total:
-                    raise ValueError(
-                        f"Stok buku pada baris {baris} tidak valid."
-                    )
-
-                conn.execute(
-                    "INSERT OR IGNORE INTO penulis (nama_penulis) VALUES (?)",
-                    (penulis,),
-                )
-                id_penulis = conn.execute(
-                    "SELECT id FROM penulis WHERE nama_penulis=?", (penulis,)
-                ).fetchone()["id"]
-                conn.execute(
-                    "INSERT OR IGNORE INTO penerbit (nama_penerbit) VALUES (?)",
-                    (penerbit,),
-                )
-                id_penerbit = conn.execute(
-                    "SELECT id FROM penerbit WHERE nama_penerbit=?", (penerbit,)
-                ).fetchone()["id"]
-                existing = conn.execute(
-                    """SELECT b.id, b.tahun_terbit FROM master_buku_ref r
-                       JOIN buku b ON b.id=r.id_buku WHERE r.kode_sumber=?""",
-                    (kode_sumber,),
-                ).fetchone()
-                if not existing:
-                    existing = conn.execute(
-                        "SELECT id, tahun_terbit FROM buku WHERE kode_buku=?",
-                        (kode_sumber,),
-                    ).fetchone()
-                if not existing:
-                    existing = conn.execute(
-                        """SELECT b.id, b.tahun_terbit FROM buku b
-                           JOIN penulis pn ON pn.id=b.id_penulis
-                           JOIN penerbit pb ON pb.id=b.id_penerbit
-                           WHERE b.isbn=? AND b.judul=? AND b.kategori=?
-                             AND pn.nama_penulis=? AND pb.nama_penerbit=?
-                             AND b.id NOT IN (
-                                 SELECT id_buku FROM master_buku_ref
-                                 WHERE kode_sumber != ?
-                             )
-                           ORDER BY b.id LIMIT 1""",
-                        (isbn, judul, kategori, penulis, penerbit, kode_sumber),
-                    ).fetchone()
-                id_buku = existing["id"] if existing else None
-                dipinjam = 0
-                if id_buku is not None:
-                    dipinjam = conn.execute(
-                        """SELECT COUNT(*) FROM transaksi
-                           WHERE id_buku=? AND status IN ('DIPINJAM','TERLAMBAT')""",
-                        (id_buku,),
-                    ).fetchone()[0]
-                stok_tersedia = max(min(tersedia, total) - dipinjam, 0)
-                tahun_terbit = existing["tahun_terbit"] if existing else 0
-
-                if existing:
-                    conn.execute(
-                        """UPDATE buku SET isbn=?, judul=?, kategori=?, id_penulis=?,
-                           id_penerbit=?, tahun_terbit=?, stok_total=?, stok_tersedia=?
-                           WHERE id=?""",
-                        (isbn, judul, kategori, id_penulis, id_penerbit, tahun_terbit,
-                         total, stok_tersedia, id_buku),
-                    )
-                else:
-                    conn.execute(
-                        """INSERT INTO buku
-                           (kode_buku,isbn,judul,kategori,id_penulis,id_penerbit,
-                            tahun_terbit,stok_total,stok_tersedia)
-                           VALUES (?,?,?,?,?,?,?,?,?)""",
-                        (f"__MASTER_{kode_sumber}__", isbn, judul, kategori, id_penulis, id_penerbit,
-                         tahun_terbit, total, stok_tersedia),
-                    )
-                    id_buku = conn.execute(
-                        "SELECT id FROM buku WHERE kode_buku=?",
-                        (f"__MASTER_{kode_sumber}__",),
-                    ).fetchone()["id"]
-                conn.execute(
-                    """INSERT INTO master_buku_ref (kode_sumber,id_buku) VALUES (?,?)
-                       ON CONFLICT(kode_sumber) DO UPDATE SET id_buku=excluded.id_buku""",
-                    (kode_sumber, id_buku),
-                )
+        if mapped:
+            continue
+        existing = conn.execute(
+            "SELECT id FROM buku WHERE kode_buku=?", (kode,)
+        ).fetchone()
+        if existing:
+            id_buku = existing["id"]
+        else:
             conn.execute(
-                """INSERT INTO master_data_sync (sumber,checksum) VALUES ('buku',?)
-                   ON CONFLICT(sumber) DO UPDATE SET checksum=excluded.checksum""",
-                (checksum_buku,),
+                "INSERT OR IGNORE INTO penulis (nama_penulis) VALUES (?)",
+                (data["penulis"],),
             )
-
-        if peminjam_berubah:
-            for baris, row in enumerate(peminjam.to_dict("records"), start=2):
-                nim = _teks_excel(row["NIM"])
-                nama = _teks_excel(row["Nama"])
-                kelas = _teks_excel(row["Kelas"])
-                prodi = _teks_excel(row["Program Studi"])
-                jurusan = _teks_excel(row["Jurusan"])
-                if not any((nim, nama, kelas, prodi, jurusan)):
-                    continue
-                if not all((nim, nama, kelas, prodi, jurusan)):
-                    raise ValueError(
-                        f"Data peminjam pada baris {baris} belum lengkap."
-                    )
-                conn.execute(
-                    """INSERT INTO peminjam
-                       (nim,nama,program_studi,jurusan,kelas,no_whatsapp)
-                       VALUES (?,?,?,?,?,'')
-                       ON CONFLICT(nim) DO UPDATE SET
-                       nama=excluded.nama, program_studi=excluded.program_studi,
-                       jurusan=excluded.jurusan, kelas=excluded.kelas""",
-                    (nim, nama, prodi, jurusan, kelas),
-                )
+            id_penulis = conn.execute(
+                "SELECT id FROM penulis WHERE nama_penulis=?", (data["penulis"],)
+            ).fetchone()["id"]
             conn.execute(
-                """INSERT INTO master_data_sync (sumber,checksum) VALUES ('peminjam',?)
-                   ON CONFLICT(sumber) DO UPDATE SET checksum=excluded.checksum""",
-                (checksum_peminjam,),
+                "INSERT OR IGNORE INTO penerbit (nama_penerbit) VALUES (?)",
+                (data["penerbit"],),
             )
-        conn.execute("RELEASE SAVEPOINT sinkronisasi_master_excel")
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT sinkronisasi_master_excel")
-        conn.execute("RELEASE SAVEPOINT sinkronisasi_master_excel")
-        raise
+            id_penerbit = conn.execute(
+                "SELECT id FROM penerbit WHERE nama_penerbit=?", (data["penerbit"],)
+            ).fetchone()["id"]
+            stok = max(min(data["tersedia"], data["total"]), 0)
+            cur = conn.execute(
+                """INSERT INTO buku
+                   (kode_buku, isbn, judul, kategori, id_penulis, id_penerbit,
+                    tahun_terbit, stok_total, stok_tersedia)
+                   VALUES (?,?,?,?,?,?,0,?,?)""",
+                (f"__MASTER_{kode}__", data["isbn"], data["judul"],
+                 data["kategori"], id_penulis, id_penerbit,
+                 data["total"], stok),
+            )
+            id_buku = cur.lastrowid
+        conn.execute(
+            """INSERT INTO master_buku_ref (kode_sumber, id_buku) VALUES (?,?)
+               ON CONFLICT(kode_sumber) DO UPDATE SET id_buku=excluded.id_buku""",
+            (kode, id_buku),
+        )
+
+    for data in PEMINJAM_MASTER:
+        conn.execute(
+            """INSERT OR IGNORE INTO peminjam
+               (nim, nama, program_studi, jurusan, kelas, no_whatsapp)
+               VALUES (?,?,?,?,?,'')""",
+            (data["nim"], data["nama"], data["program_studi"],
+             data["jurusan"], data["kelas"]),
+        )
 
 
 def _sinkronkan_kode_kategori_buku(conn):
