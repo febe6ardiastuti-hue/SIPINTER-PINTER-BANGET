@@ -752,6 +752,63 @@ def daftar_jejak_audit(limit=500):
     )
 
 
+def hapus_pengguna(id_pengguna, actor=None):
+    if not isinstance(actor, dict):
+        raise PermissionError("Pengguna yang menghapus akun tidak diketahui.")
+
+    conn = koneksi()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        pelaku = conn.execute(
+            "SELECT id,username,role FROM pengguna WHERE id=?",
+            (actor.get("id"),),
+        ).fetchone()
+        if not pelaku or pelaku["role"] != "admin":
+            raise PermissionError("Hanya admin yang dapat menghapus akun pengguna.")
+        if pelaku["id"] == id_pengguna:
+            raise ValueError("Akun yang sedang digunakan tidak dapat dihapus.")
+
+        target = conn.execute(
+            "SELECT id,username,role FROM pengguna WHERE id=?",
+            (id_pengguna,),
+        ).fetchone()
+        if not target:
+            raise ValueError("Pengguna tidak ditemukan.")
+        if target["role"] == "admin":
+            jumlah_admin = conn.execute(
+                "SELECT COUNT(*) FROM pengguna WHERE role='admin'"
+            ).fetchone()[0]
+            if jumlah_admin <= 1:
+                raise ValueError("Admin terakhir tidak dapat dihapus.")
+
+        conn.execute(
+            "UPDATE jejak_audit SET id_pengguna=NULL WHERE id_pengguna=?",
+            (id_pengguna,),
+        )
+        conn.execute("DELETE FROM pengguna WHERE id=?", (id_pengguna,))
+        conn.execute(
+            """INSERT INTO jejak_audit
+               (id_pengguna,username,aksi,entitas,id_entitas,rincian,dibuat_pada)
+               VALUES (?,?,?,?,?,?,?)""",
+            (
+                pelaku["id"],
+                pelaku["username"],
+                "HAPUS_PENGGUNA",
+                "pengguna",
+                id_pengguna,
+                f"Akun {target['username']} dihapus.",
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def batalkan_transaksi(id_transaksi, actor=None, alasan=""):
     if not isinstance(actor, dict):
         raise PermissionError("Pengguna yang melakukan pembatalan tidak diketahui.")

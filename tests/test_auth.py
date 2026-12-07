@@ -142,6 +142,47 @@ class AuthenticationTests(unittest.TestCase):
             db.buat_admin_awal("admin.kedua", "Password Aman # 2027")
         self.assertEqual(db.jumlah_pengguna(), 1)
 
+    def test_admin_can_delete_user_and_audit_history_is_preserved(self):
+        admin = db.buat_admin_awal("admin.testing", "Password Aman # 2026")
+        petugas = db.buat_pengguna(
+            "petugas.testing", "Password Petugas # 2026", "petugas"
+        )
+        audit_id = db.catat_jejak_audit(
+            petugas["id"],
+            petugas["username"],
+            "AKSI_UJI",
+            "pengguna",
+            petugas["id"],
+            "Jejak sebelum akun dihapus.",
+        )
+
+        with self.assertRaises(PermissionError):
+            db.hapus_pengguna(petugas["id"], petugas)
+        with self.assertRaises(ValueError):
+            db.hapus_pengguna(admin["id"], admin)
+
+        app = AppTest.from_file(str(APP_PATH)).run()
+        app.text_input(key="login_username").set_value("admin.testing")
+        app.text_input(key="login_password").set_value("Password Aman # 2026")
+        app.form_submit_button[0].click().run()
+        app.button(key="nav_Pengguna").click().run()
+        app.button(key=f"hapus_pengguna_{petugas['id']}").click().run()
+        app.button(key="konfirmasi_hapus_pengguna_ya").click().run()
+
+        self.assertEqual(
+            db.q("SELECT COUNT(*) AS jumlah FROM pengguna WHERE id=?", (petugas["id"],))[0]["jumlah"],
+            0,
+        )
+        jejak_lama = db.q("SELECT * FROM jejak_audit WHERE id=?", (audit_id,))[0]
+        self.assertIsNone(jejak_lama["id_pengguna"])
+        self.assertEqual(jejak_lama["username"], petugas["username"])
+        jejak_hapus = db.q(
+            "SELECT * FROM jejak_audit WHERE aksi='HAPUS_PENGGUNA' AND id_entitas=?",
+            (petugas["id"],),
+        )[0]
+        self.assertEqual(jejak_hapus["id_pengguna"], admin["id"])
+        self.assertEqual(jejak_hapus["username"], admin["username"])
+
     def test_legacy_database_migration_preserves_library_data(self):
         conn = sqlite3.connect(self.test_db_path)
         try:

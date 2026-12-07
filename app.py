@@ -403,22 +403,49 @@ def halaman_dashboard():
             unsafe_allow_html=True,
         )
 
+    hari_ini = date.today()
+    filter_periode = st.columns(2)
+    tanggal_mulai = filter_periode[0].date_input(
+        "Tanggal Mulai",
+        value=hari_ini - timedelta(days=30),
+        key="dashboard_tanggal_mulai",
+    )
+    tanggal_selesai = filter_periode[1].date_input(
+        "Tanggal Selesai",
+        value=hari_ini,
+        key="dashboard_tanggal_selesai",
+    )
+    if tanggal_mulai > tanggal_selesai:
+        st.error("Tanggal mulai tidak boleh lebih besar dari tanggal selesai.")
+        return
+
+    indikator = db.q(
+        """SELECT
+               COUNT(CASE WHEN status IN ('DIPINJAM','TERLAMBAT') THEN 1 END) AS dipinjam,
+               COUNT(DISTINCT CASE WHEN status IN ('DIPINJAM','TERLAMBAT')
+                                   THEN id_peminjam END) AS peminjam_aktif,
+               COUNT(CASE WHEN status='TERLAMBAT' THEN 1 END) AS terlambat,
+               COALESCE(SUM(total_denda),0) AS total_denda
+           FROM transaksi
+           WHERE tanggal_pinjam BETWEEN ? AND ?""",
+        (str(tanggal_mulai), str(tanggal_selesai)),
+    )[0]
     total_judul = db.q("SELECT COUNT(*) n FROM buku")[0]["n"]
     stok = db.q("SELECT COALESCE(SUM(stok_tersedia),0) n FROM buku")[0]["n"]
-    dipinjam = db.q("SELECT COUNT(*) n FROM transaksi WHERE status IN ('DIPINJAM','TERLAMBAT')")[0]["n"]
-    pem_aktif = db.q("SELECT COUNT(DISTINCT id_peminjam) n FROM transaksi WHERE status IN ('DIPINJAM','TERLAMBAT')")[0]["n"]
-    telat = db.q("SELECT COUNT(*) n FROM transaksi WHERE status='TERLAMBAT'")[0]["n"]
-    total_denda = db.q("SELECT COALESCE(SUM(total_denda),0) n FROM transaksi WHERE total_denda>0")[0]["n"]
 
     kartu = [
         ("Total Judul Buku", total_judul),
         ("Stok Tersedia", stok),
-        ("Buku Sedang Dipinjam", dipinjam),
-        ("Peminjam Aktif", pem_aktif),
-        ("Transaksi Terlambat", telat),
-        ("Total Denda", rp(total_denda)),
+        ("Buku Sedang Dipinjam", indikator["dipinjam"]),
+        ("Peminjam Aktif", indikator["peminjam_aktif"]),
+        ("Transaksi Terlambat", indikator["terlambat"]),
+        ("Total Denda", rp(indikator["total_denda"])),
     ]
 
+    st.caption(
+        "Indikator transaksi mengikuti tanggal pinjam pada periode terpilih; "
+        "jumlah judul dan stok menunjukkan kondisi saat ini."
+    )
     cols = st.columns(3)
     for i, (label, val) in enumerate(kartu):
         with cols[i % 3]:
@@ -426,51 +453,83 @@ def halaman_dashboard():
 
     st.markdown("---")
     st.subheader("Daftar Pinjaman Aktif")
-    
-    with st.container():
-        c1, c2, c3, c4, c5, c6 = st.columns([1.5, 2.5, 2.5, 2.5, 2, 1])
-        c1.markdown("**ID Transaksi**")
-        c2.markdown("**Nama Peminjam**")
-        c2.selectbox("Urut Nama", ["A-Z", "Z-A"], key="dash_sort_nama", label_visibility="collapsed")
-        
-        c3.markdown("**Kategori Buku**")
-        c3.selectbox("Kategori", ["Semua"] + list(db.KATEGORI_BUKU.keys()), key="dash_kat_buku", label_visibility="collapsed")
-        
-        c4.markdown("**Waktu**")
-        c4.selectbox("Urut Waktu", ["Terdekat", "Terlama"], key="dash_sort_waktu", label_visibility="collapsed")
-        
-        c5.markdown("**Status**")
-        f_status = c5.selectbox("Filter Status", ["Semua", "DIPINJAM", "TERLAMBAT"], key="dash_filter_status", label_visibility="collapsed")
-        
-        c6.markdown("**Aksi**")
+    filter_daftar = st.columns(3)
+    urutan = filter_daftar[0].selectbox(
+        "Urutkan Daftar",
+        ["Tenggat Terdekat", "Tenggat Terjauh", "Nama A-Z", "Nama Z-A"],
+        key="dash_sort",
+    )
+    kategori = filter_daftar[1].selectbox(
+        "Kategori Buku",
+        ["Semua"] + list(db.KATEGORI_BUKU.keys()),
+        key="dash_kat_buku",
+    )
+    f_status = filter_daftar[2].selectbox(
+        "Status",
+        ["Semua", "DIPINJAM", "TERLAMBAT"],
+        key="dash_filter_status",
+    )
 
-    sql = """SELECT t.*, p.nama AS nama_peminjam, p.no_whatsapp, p.nim, p.jurusan, p.program_studi, p.kelas,
-             b.judul, b.kode_buku, b.kategori FROM transaksi t 
-             JOIN peminjam p ON p.id=t.id_peminjam JOIN buku b ON b.id=t.id_buku
-             WHERE t.status IN ('DIPINJAM','TERLAMBAT')"""
-             
-    if f_status != "Semua": sql += f" AND t.status = '{f_status}'"
-    if st.session_state["dash_kat_buku"] != "Semua": sql += f" AND b.kategori = '{st.session_state['dash_kat_buku']}'"
-    
-    if st.session_state["dash_sort_nama"] == "A-Z": sql += " ORDER BY p.nama ASC"
-    else: sql += " ORDER BY p.nama DESC"
-    
-    rows = db.q(sql)
+    urutan_sql = {
+        "Tenggat Terdekat": "t.tanggal_tenggat ASC, p.nama ASC",
+        "Tenggat Terjauh": "t.tanggal_tenggat DESC, p.nama ASC",
+        "Nama A-Z": "p.nama ASC, t.tanggal_tenggat ASC",
+        "Nama Z-A": "p.nama DESC, t.tanggal_tenggat ASC",
+    }[urutan]
+    sql = """SELECT t.*, p.nama AS nama_peminjam, p.no_whatsapp, p.nim,
+                    p.jurusan, p.program_studi, p.kelas,
+                    b.judul, b.kode_buku, b.kategori
+             FROM transaksi t
+             JOIN peminjam p ON p.id=t.id_peminjam
+             JOIN buku b ON b.id=t.id_buku
+             WHERE t.status IN ('DIPINJAM','TERLAMBAT')
+               AND t.tanggal_pinjam BETWEEN ? AND ?"""
+    params = [str(tanggal_mulai), str(tanggal_selesai)]
+    if f_status != "Semua":
+        sql += " AND t.status=?"
+        params.append(f_status)
+    if kategori != "Semua":
+        sql += " AND b.kategori=?"
+        params.append(kategori)
+    sql += f" ORDER BY {urutan_sql}, t.id DESC LIMIT 5"
+    rows = db.q(sql, params)
     if not rows:
         st.info("Tidak ada data.")
     else:
+        st.caption("Menampilkan maksimal 5 pinjaman aktif pada periode terpilih.")
+        header = st.columns([1.5, 2.2, 3.2, 1.8, 1.5, 1])
+        for column, label in zip(
+            header,
+            ("ID Transaksi", "Nama Peminjam", "Buku", "Tenggat", "Status", "Aksi"),
+        ):
+            column.markdown(f"**{label}**")
         for t in rows:
             hari, denda = db.hitung_denda(t)
-            p = {"nama": t["nama_peminjam"], "nim": t["nim"], "jurusan": t["jurusan"], "program_studi": t["program_studi"], "kelas": t["kelas"]}
+            p = {
+                "nama": t["nama_peminjam"], "nim": t["nim"],
+                "jurusan": t["jurusan"], "program_studi": t["program_studi"],
+                "kelas": t["kelas"],
+            }
             b = {"judul": t["judul"], "kode_buku": t["kode_buku"]}
+            pesan = (
+                wa_terlambat(t, p, b, hari, denda)
+                if t["status"] == "TERLAMBAT"
+                else wa_sukses_pinjam(
+                    t, p, b, tgl(t["tanggal_tenggat"])
+                )
+            )
 
-            pesan = wa_terlambat(t, p, b, hari, denda) if t["status"] == "TERLAMBAT" else wa_sukses_pinjam(t, p, b, tgl(t["tanggal_tenggat"]))
-
-            c1, c2, c3, c4, c5, c6 = st.columns([1.5, 2.5, 2.5, 2.5, 2, 1])
-            if c1.button(t["kode_transaksi"], key=f"d_kode_{t['id']}", icon=":material/visibility:", use_container_width=True):
-                buka_detail_trx(t["id"]); st.rerun()
+            c1, c2, c3, c4, c5, c6 = st.columns(
+                [1.5, 2.2, 3.2, 1.8, 1.5, 1]
+            )
+            if c1.button(
+                t["kode_transaksi"], key=f"d_kode_{t['id']}",
+                icon=":material/visibility:", use_container_width=True,
+            ):
+                buka_detail_trx(t["id"])
+                st.rerun()
             c2.write(t["nama_peminjam"])
-            c3.write(t["kategori"])
+            c3.write(f"{t['kode_buku']} — {t['judul']}")
             c4.write(tgl(t["tanggal_tenggat"]))
             c5.markdown(badge(t["status"]), unsafe_allow_html=True)
             with c6:
@@ -506,17 +565,26 @@ def halaman_transaksi():
     c1, c2, c3, c4, c5, c6, c7 = st.columns([1.5, 2, 2.5, 1.8, 2, 1.8, 1.5])
     c1.markdown("**ID Transaksi**")
     c2.markdown("**Nama Peminjam**")
-    c2.selectbox("Urut Nama", ["A-Z", "Z-A"], key="trx_sort_nama", label_visibility="collapsed")
     
     c3.markdown("**Judul Buku**")
     c4.markdown("**Kategori Buku**")
     c4.selectbox("Kategori", ["Semua"] + list(db.KATEGORI_BUKU.keys()), key="trx_kat_buku", label_visibility="collapsed")
     
-    c5.markdown("**Waktu**")
-    c5.selectbox("Urut Waktu", ["Terbaru", "Terlama"], key="trx_sort_waktu", label_visibility="collapsed")
+    c5.markdown("**Urutkan**")
+    urutan = c5.selectbox(
+        "Urutkan Transaksi",
+        ["Terbaru", "Terlama", "Nama A-Z", "Nama Z-A"],
+        key="trx_sort",
+        label_visibility="collapsed",
+    )
     
     c6.markdown("**Status**")
-    f_status = c6.selectbox("Filter Status", ["Semua", "DIPINJAM", "TERLAMBAT", "DIKEMBALIKAN"], key="trx_filter_status", label_visibility="collapsed")
+    f_status = c6.selectbox(
+        "Filter Status",
+        ["Semua", "DIPINJAM", "TERLAMBAT", "DIKEMBALIKAN", "DIBATALKAN"],
+        key="trx_filter_status",
+        label_visibility="collapsed",
+    )
     c7.markdown("**Aksi**")
 
     sql = """SELECT t.*, p.nama AS nama_peminjam, b.kode_buku, b.judul, b.kategori FROM transaksi t 
@@ -531,11 +599,13 @@ def halaman_transaksi():
     if f_status != "Semua": sql += f" AND t.status = '{f_status}'"
     if st.session_state["trx_kat_buku"] != "Semua": sql += f" AND b.kategori = '{st.session_state['trx_kat_buku']}'"
     
-    if st.session_state["trx_sort_nama"] == "A-Z": sql += " ORDER BY p.nama ASC"
-    else: sql += " ORDER BY p.nama DESC"
-    
-    if st.session_state["trx_sort_waktu"] == "Terbaru": sql += ", t.id DESC"
-    else: sql += ", t.id ASC"
+    urutan_sql = {
+        "Terbaru": "t.tanggal_pinjam DESC, t.id DESC",
+        "Terlama": "t.tanggal_pinjam ASC, t.id ASC",
+        "Nama A-Z": "p.nama ASC, t.tanggal_pinjam DESC, t.id DESC",
+        "Nama Z-A": "p.nama DESC, t.tanggal_pinjam DESC, t.id DESC",
+    }[urutan]
+    sql += f" ORDER BY {urutan_sql}"
         
     data = db.q(sql, params)
     if not data:
@@ -934,9 +1004,13 @@ def halaman_master_buku():
     penerbit_all = db.q("SELECT * FROM penerbit ORDER BY nama_penerbit")
     kolom = st.columns([1.5, 2.2, 1.5, 1.7, 1.7, 1.2, 1.5])
     kolom[0].markdown("**Kode Buku**")
-    kolom[0].selectbox("Urut Kode", ["A-Z", "Z-A"], key="buku_sort_kode", label_visibility="collapsed")
+    urutan = kolom[0].selectbox(
+        "Urutkan Buku",
+        ["Kode A-Z", "Kode Z-A", "Judul A-Z", "Judul Z-A"],
+        key="buku_sort",
+        label_visibility="collapsed",
+    )
     kolom[1].markdown("**Judul Buku**")
-    kolom[1].selectbox("Urut Judul", ["A-Z", "Z-A"], key="buku_sort_judul", label_visibility="collapsed")
     kolom[2].markdown("**Kategori**")
     kolom[2].selectbox(
         "Filter Kategori", ["Semua"] + list(db.KATEGORI_BUKU.keys()),
@@ -976,9 +1050,13 @@ def halaman_master_buku():
         sql += " AND b.stok_tersedia > 0"
     elif st.session_state["buku_filter_stok"] == "Habis":
         sql += " AND b.stok_tersedia <= 0"
-    order_kode = "ASC" if st.session_state["buku_sort_kode"] == "A-Z" else "DESC"
-    order_judul = "ASC" if st.session_state["buku_sort_judul"] == "A-Z" else "DESC"
-    sql += f" ORDER BY b.kode_buku {order_kode}, b.judul {order_judul}"
+    urutan_sql = {
+        "Kode A-Z": "b.kode_buku ASC, b.judul ASC",
+        "Kode Z-A": "b.kode_buku DESC, b.judul ASC",
+        "Judul A-Z": "b.judul ASC, b.kode_buku ASC",
+        "Judul Z-A": "b.judul DESC, b.kode_buku ASC",
+    }[urutan]
+    sql += f" ORDER BY {urutan_sql}"
     data = db.q(sql, params)
 
     for b in data:
@@ -1241,14 +1319,13 @@ def halaman_master_anggota():
         kelas for daftar in db.DATA_JURUSAN_PRODI_KELAS.values() for _, kelas in daftar
     })
     filter_cols = st.columns([1.3, 1.5, 1.8, 2, 1.2, 1.6, 1.2])
-    filter_cols[0].markdown("**NIM**")
-    filter_cols[0].selectbox(
-        "Urut NIM", ["A-Z", "Z-A"], key="pem_sort_nim", label_visibility="collapsed",
+    urutan = filter_cols[0].selectbox(
+        "Urutkan Anggota",
+        ["NIM A-Z", "NIM Z-A", "Nama A-Z", "Nama Z-A"],
+        key="pem_sort",
+        label_visibility="collapsed",
     )
     filter_cols[1].markdown("**Nama**")
-    filter_cols[1].selectbox(
-        "Urut Nama", ["A-Z", "Z-A"], key="pem_sort_nama", label_visibility="collapsed",
-    )
     filter_cols[2].markdown("**Jurusan**")
     filter_cols[2].selectbox(
         "Filter Jurusan", ["Semua"] + jurusan_options,
@@ -1286,9 +1363,13 @@ def halaman_master_anggota():
     if wa_filter:
         sql += " AND no_whatsapp LIKE ?"
         params.append(f"%{wa_filter}%")
-    arah_nim = "ASC" if st.session_state["pem_sort_nim"] == "A-Z" else "DESC"
-    arah_nama = "ASC" if st.session_state["pem_sort_nama"] == "A-Z" else "DESC"
-    sql += f" ORDER BY nim {arah_nim}, nama {arah_nama}"
+    urutan_sql = {
+        "NIM A-Z": "nim ASC, nama ASC",
+        "NIM Z-A": "nim DESC, nama ASC",
+        "Nama A-Z": "nama ASC, nim ASC",
+        "Nama Z-A": "nama DESC, nim ASC",
+    }[urutan]
+    sql += f" ORDER BY {urutan_sql}"
     data = db.q(sql, params)
 
     header = st.columns([1.3, 1.5, 1.8, 2, 1.2, 1.6, 1.2])
@@ -1692,14 +1773,56 @@ def halaman_pengguna(pengguna):
 
     st.subheader("Akun Terdaftar")
     st.caption("Password dan hash password tidak ditampilkan.")
-    header = st.columns([3, 2, 3])
-    for column, label in zip(header, ("Username", "Peran", "Dibuat")):
+    konfirmasi_hapus = st.session_state.get("konfirmasi_hapus_pengguna")
+    if konfirmasi_hapus:
+        with st.container(border=True):
+            st.warning(
+                f"Yakin ingin menghapus akun **{konfirmasi_hapus['username']}**? "
+                "Riwayat audit akan tetap tersimpan."
+            )
+            konfirmasi_col, batal_col = st.columns(2)
+            if konfirmasi_col.button(
+                "Ya, Hapus Akun",
+                key="konfirmasi_hapus_pengguna_ya",
+                type="primary",
+                icon=":material/delete:",
+            ):
+                try:
+                    db.hapus_pengguna(konfirmasi_hapus["id"], pengguna)
+                except (ValueError, PermissionError, sqlite3.Error) as error:
+                    st.error(f"Akun gagal dihapus: {error}")
+                else:
+                    st.session_state["konfirmasi_hapus_pengguna"] = None
+                    flash("Akun pengguna berhasil dihapus.")
+                    st.rerun()
+            if batal_col.button(
+                "Batal",
+                key="konfirmasi_hapus_pengguna_batal",
+                icon=":material/close:",
+            ):
+                st.session_state["konfirmasi_hapus_pengguna"] = None
+                st.rerun()
+
+    header = st.columns([3, 2, 3, 1.5])
+    for column, label in zip(header, ("Username", "Peran", "Dibuat", "Aksi")):
         column.markdown(f"**{label}**")
     for akun in db.daftar_pengguna():
-        row = st.columns([3, 2, 3])
+        row = st.columns([3, 2, 3, 1.5])
         row[0].write(akun["username"])
         row[1].write("Admin" if akun["role"] == "admin" else "Petugas")
         row[2].write(akun["dibuat_pada"])
+        if akun["id"] == pengguna["id"]:
+            row[3].caption("Akun aktif")
+        elif row[3].button(
+            "Hapus",
+            key=f"hapus_pengguna_{akun['id']}",
+            icon=":material/delete:",
+        ):
+            st.session_state["konfirmasi_hapus_pengguna"] = {
+                "id": akun["id"],
+                "username": akun["username"],
+            }
+            st.rerun()
 
 
 # ================= HALAMAN: LAPORAN =================
@@ -1710,7 +1833,7 @@ def halaman_laporan():
     c1, c2 = st.columns(2)
     tanggal_mulai = c1.date_input(
         "Tanggal Mulai",
-        value=hari_ini - timedelta(days=30),
+        value=hari_ini - timedelta(days=90),
         key="laporan_tanggal_mulai",
     )
     tanggal_selesai = c2.date_input(
@@ -1748,6 +1871,11 @@ def halaman_laporan():
             "Tanggal Kembali": row["tanggal_kembali"] or "",
             "Status": row["status"],
             "Denda": row["total_denda"],
+            "Sumber": (
+                "Data demo"
+                if row["dibuat_oleh_nama"] == "DATA DEMO"
+                else "Operasional"
+            ),
             "Alasan Pembatalan": row["alasan_pembatalan"] or "",
         } for row in data])
         st.dataframe(df, use_container_width=True, hide_index=True)
