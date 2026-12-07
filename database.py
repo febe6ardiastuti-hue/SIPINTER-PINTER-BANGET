@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS pengguna (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL COLLATE NOCASE UNIQUE,
     password_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('admin','petugas')),
+    role TEXT NOT NULL CHECK (role IN ('admin','kepala','petugas')),
     aktif INTEGER NOT NULL DEFAULT 1 CHECK (aktif IN (0,1)),
     dibuat_pada TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS sesi_pengguna (
@@ -128,6 +128,7 @@ def inisialisasi():
     try:
         conn.executescript(SKEMA)
         _migrasi_pengguna_aktif(conn)
+        _migrasi_role_kepala(conn)
         _migrasi_transaksi_audit(conn)
         _reset_autentikasi_lama(conn)
         _migrasi_indeks_isbn(conn)
@@ -152,6 +153,41 @@ def _migrasi_pengguna_aktif(conn):
             "ALTER TABLE pengguna ADD COLUMN aktif INTEGER NOT NULL DEFAULT 1 "
             "CHECK (aktif IN (0,1))"
         )
+
+
+def _migrasi_role_kepala(conn):
+    definisi = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='pengguna'"
+    ).fetchone()
+    if not definisi or "'kepala'" in (definisi["sql"] or ""):
+        return
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """CREATE TABLE pengguna_baru (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin','kepala','petugas')),
+                aktif INTEGER NOT NULL DEFAULT 1 CHECK (aktif IN (0,1)),
+                dibuat_pada TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
+        )
+        conn.execute(
+            """INSERT INTO pengguna_baru
+               (id,username,password_hash,role,aktif,dibuat_pada)
+               SELECT id,username,password_hash,role,aktif,dibuat_pada
+               FROM pengguna"""
+        )
+        conn.execute("DROP TABLE pengguna")
+        conn.execute("ALTER TABLE pengguna_baru RENAME TO pengguna")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
 
 
 def _reset_autentikasi_lama(conn):
@@ -527,7 +563,7 @@ def _pastikan_admin(conn, actor):
 def _buat_pengguna(username, password, role, admin_awal=False, actor=None):
     username = _validasi_username(username)
     password_hash = hash_password(password)
-    if role not in ("admin", "petugas"):
+    if role not in ("admin", "kepala", "petugas"):
         raise ValueError("Peran pengguna tidak valid.")
 
     conn = koneksi()
@@ -926,8 +962,8 @@ def hapus_pengguna(id_pengguna, actor=None):
 def batalkan_transaksi(id_transaksi, actor=None, alasan=""):
     if not isinstance(actor, dict):
         raise PermissionError("Pengguna yang melakukan pembatalan tidak diketahui.")
-    if actor.get("role") != "admin":
-        raise PermissionError("Hanya admin yang dapat membatalkan transaksi.")
+    if actor.get("role") != "kepala":
+        raise PermissionError("Hanya kepala perpustakaan yang dapat membatalkan transaksi.")
     alasan = str(alasan or "").strip()
     if not alasan:
         raise ValueError("Alasan pembatalan wajib diisi.")

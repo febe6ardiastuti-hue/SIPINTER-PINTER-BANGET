@@ -36,6 +36,33 @@ if any(not hasattr(db, nama) for nama in _API_AUTENTIKASI_DB):
 # ================= KONFIG =================
 st.set_page_config(page_title="SIPINTER", layout="wide")
 
+MENU_PER_PERAN = {
+    "petugas": [
+        "Dashboard", "Peminjaman", "Pengembalian", "Transaksi", "Denda",
+        "Laporan", "Buku", "Anggota", "Penulis", "Penerbit", "Kategori",
+    ],
+    "kepala": [
+        "Dashboard", "Peminjaman", "Pengembalian", "Transaksi", "Denda",
+        "Laporan", "Buku", "Anggota", "Penulis", "Penerbit", "Kategori",
+    ],
+    "admin": ["Laporan", "Pengguna"],
+}
+HALAMAN_AWAL = {"petugas": "Dashboard", "kepala": "Dashboard", "admin": "Laporan"}
+LABEL_PERAN = {"petugas": "Petugas", "kepala": "Kepala", "admin": "Admin"}
+
+
+def _menu_diizinkan(role):
+    return MENU_PER_PERAN.get(role, MENU_PER_PERAN["petugas"])
+
+
+def _halaman_awal(role):
+    return HALAMAN_AWAL.get(role, "Dashboard")
+
+
+def _boleh_ubah_master():
+    pengguna = st.session_state.get("pengguna_login") or {}
+    return pengguna.get("role") == "kepala"
+
 css = Path(__file__).parent / "assets" / "style.css"
 logo_path = Path(__file__).parent / "assets" / "logo-sipinter.png"
 if css.exists():
@@ -200,7 +227,7 @@ def _mulai_sesi(pengguna):
     token = db.buat_sesi_pengguna(pengguna["id"])
     st.session_state["pengguna_login"] = pengguna
     st.session_state["_session_token"] = token
-    st.session_state["halaman"] = "Dashboard"
+    st.session_state["halaman"] = _halaman_awal(pengguna.get("role"))
 
 
 def halaman_login():
@@ -346,53 +373,61 @@ def render_sidebar(pengguna):
             st.image(str(logo_path), width=120)
         st.markdown('<div class="sidebar-logo"><h2>SIPINTER</h2></div>', unsafe_allow_html=True)
         
-        aktif = "menu-active" if st.session_state["halaman"] == "Dashboard" else ""
-        st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
-        if st.button(
-            "Dashboard", key="nav_dash", icon=":material/dashboard:",
-            type="primary" if aktif else "secondary", use_container_width=True,
-        ):
-            st.session_state.update(halaman="Dashboard", mode_tambah=False); tutup_detail(); st.rerun()
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        st.markdown('<div class="menu-kategori">PROSES</div>', unsafe_allow_html=True)
-        for nama in ["Peminjaman", "Pengembalian"]:
-            aktif = "menu-active" if st.session_state["halaman"] == nama else ""
+        menu = _menu_diizinkan(pengguna["role"])
+        if "Dashboard" in menu:
+            aktif = "menu-active" if st.session_state["halaman"] == "Dashboard" else ""
             st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
             if st.button(
-                nama, key=f"nav_{nama}", icon=nav_icons[nama],
+                "Dashboard", key="nav_dash", icon=":material/dashboard:",
                 type="primary" if aktif else "secondary", use_container_width=True,
             ):
-                st.session_state.update(halaman=nama, mode_tambah=False); tutup_detail(); st.rerun()
+                st.session_state.update(halaman="Dashboard", mode_tambah=False); tutup_detail(); st.rerun()
             st.markdown('</div>', unsafe_allow_html=True)
 
-        st.markdown('<div class="menu-kategori">TRANSAKSI</div>', unsafe_allow_html=True)
-        for nama in ["Transaksi", "Denda", "Laporan"]:
-            aktif = "menu-active" if st.session_state["halaman"] == nama else ""
-            st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
-            if st.button(
-                nama, key=f"nav_{nama}", icon=nav_icons[nama],
-                type="primary" if aktif else "secondary", use_container_width=True,
-            ):
-                st.session_state.update(halaman=nama, mode_tambah=False); tutup_detail(); st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
+        proses = [nama for nama in ["Peminjaman", "Pengembalian"] if nama in menu]
+        if proses:
+            st.markdown('<div class="menu-kategori">PROSES</div>', unsafe_allow_html=True)
+            for nama in proses:
+                aktif = "menu-active" if st.session_state["halaman"] == nama else ""
+                st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
+                if st.button(
+                    nama, key=f"nav_{nama}", icon=nav_icons[nama],
+                    type="primary" if aktif else "secondary", use_container_width=True,
+                ):
+                    st.session_state.update(halaman=nama, mode_tambah=False); tutup_detail(); st.rerun()
+                st.markdown('</div>', unsafe_allow_html=True)
 
-        st.markdown('<div class="menu-kategori">MASTER DATA</div>', unsafe_allow_html=True)
-        master_data = ["Buku", "Anggota", "Penulis", "Penerbit", "Kategori"]
-        if pengguna["role"] == "admin":
-            master_data.append("Pengguna")
-        for nama in master_data:
-            aktif = "menu-active" if st.session_state["halaman"] == nama else ""
-            st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
-            if st.button(
-                nama, key=f"nav_{nama}", icon=nav_icons[nama],
-                type="primary" if aktif else "secondary", use_container_width=True,
-            ):
-                st.session_state.update(halaman=nama, mode_tambah=False); tutup_detail(); st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
+        transaksi = [nama for nama in ["Transaksi", "Denda", "Laporan"] if nama in menu]
+        if transaksi:
+            st.markdown('<div class="menu-kategori">TRANSAKSI</div>', unsafe_allow_html=True)
+            for nama in transaksi:
+                aktif = "menu-active" if st.session_state["halaman"] == nama else ""
+                st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
+                if st.button(
+                    nama, key=f"nav_{nama}", icon=nav_icons[nama],
+                    type="primary" if aktif else "secondary", use_container_width=True,
+                ):
+                    st.session_state.update(halaman=nama, mode_tambah=False); tutup_detail(); st.rerun()
+                st.markdown('</div>', unsafe_allow_html=True)
+
+        master_data = [
+            nama for nama in ["Buku", "Anggota", "Penulis", "Penerbit", "Kategori", "Pengguna"]
+            if nama in menu
+        ]
+        if master_data:
+            st.markdown('<div class="menu-kategori">MASTER DATA</div>', unsafe_allow_html=True)
+            for nama in master_data:
+                aktif = "menu-active" if st.session_state["halaman"] == nama else ""
+                st.markdown(f'<div class="{aktif}">', unsafe_allow_html=True)
+                if st.button(
+                    nama, key=f"nav_{nama}", icon=nav_icons[nama],
+                    type="primary" if aktif else "secondary", use_container_width=True,
+                ):
+                    st.session_state.update(halaman=nama, mode_tambah=False); tutup_detail(); st.rerun()
+                st.markdown('</div>', unsafe_allow_html=True)
 
         st.markdown("---")
-        peran = "Admin" if pengguna["role"] == "admin" else "Petugas"
+        peran = LABEL_PERAN.get(pengguna["role"], pengguna["role"])
         st.caption(f"Masuk sebagai **{pengguna['username']}** ({peran})")
         with st.expander("Ganti Password"):
             with st.form("form_ganti_password", clear_on_submit=True):
@@ -442,21 +477,6 @@ def halaman_dashboard():
             """,
             unsafe_allow_html=True,
         )
-
-    pengguna = st.session_state.get("pengguna_login")
-    if (
-        pengguna
-        and pengguna.get("role") == "admin"
-        and db.jumlah_transaksi() == 0
-    ):
-        st.info(
-            "Belum ada transaksi. Muat data demo agar dashboard dan halaman "
-            "transaksi terisi otomatis dari master data."
-        )
-        if st.button("Muat Data Demo", icon=":material/dataset:"):
-            jumlah_demo = db.buat_data_demo()
-            flash(f"{jumlah_demo} transaksi demo berhasil dimuat.")
-            st.rerun()
 
     hari_ini = date.today()
     filter_periode = st.columns(2)
@@ -894,12 +914,13 @@ def halaman_denda():
 # ================= HALAMAN: MASTER DATA =================
 def halaman_master_buku():
     st.title("Data Buku")
+    boleh_ubah = _boleh_ubah_master()
     
-    if st.button("Tambah Buku", type="primary", icon=":material/add:"):
+    if boleh_ubah and st.button("Tambah Buku", type="primary", icon=":material/add:"):
         st.session_state["mode_edit_buku"] = None
         st.session_state["mode_tambah"] = "buku"
         
-    if st.session_state.get("mode_tambah") == "buku":
+    if boleh_ubah and st.session_state.get("mode_tambah") == "buku":
         kategori_buku = list(db.KATEGORI_BUKU)
         if st.session_state.get("form_buku_kategori") not in kategori_buku:
             st.session_state["form_buku_kategori"] = kategori_buku[0]
@@ -942,7 +963,7 @@ def halaman_master_buku():
         st.markdown("---")
 
     edit_id = st.session_state.get("mode_edit_buku")
-    if edit_id is not None:
+    if boleh_ubah and edit_id is not None:
         buku_edit = db.q("SELECT * FROM buku WHERE id=?", (edit_id,))
         if not buku_edit:
             st.session_state["mode_edit_buku"] = None
@@ -1005,7 +1026,7 @@ def halaman_master_buku():
             st.markdown("---")
 
     konfirmasi = st.session_state.get("konfirmasi_buku")
-    if konfirmasi:
+    if boleh_ubah and konfirmasi:
         judul_konfirmasi = (
             "Simpan perubahan buku ini?"
             if konfirmasi["aksi"] == "edit"
@@ -1130,14 +1151,17 @@ def halaman_master_buku():
         baris[4].write(b["nama_penerbit"])
         baris[5].write(f"{b['stok_tersedia']} / {b['stok_total']}")
         with baris[6]:
-            edit, hapus = st.columns(2)
-            if edit.button("Edit", key=f"eb_{b['id']}", icon=":material/edit:"):
-                st.session_state["mode_tambah"] = False
-                st.session_state["mode_edit_buku"] = b["id"]
-                st.rerun()
-            if hapus.button("Hapus", key=f"hb_{b['id']}", icon=":material/delete:"):
-                st.session_state["konfirmasi_buku"] = {"aksi": "hapus", "id": b["id"]}
-                st.rerun()
+            if boleh_ubah:
+                edit, hapus = st.columns(2)
+                if edit.button("Edit", key=f"eb_{b['id']}", icon=":material/edit:"):
+                    st.session_state["mode_tambah"] = False
+                    st.session_state["mode_edit_buku"] = b["id"]
+                    st.rerun()
+                if hapus.button("Hapus", key=f"hb_{b['id']}", icon=":material/delete:"):
+                    st.session_state["konfirmasi_buku"] = {"aksi": "hapus", "id": b["id"]}
+                    st.rerun()
+            else:
+                st.caption("Lihat")
 
 def _kapitalisasi_input(kunci):
     st.session_state[kunci] = st.session_state[kunci].upper()
@@ -1145,15 +1169,16 @@ def _kapitalisasi_input(kunci):
 
 def halaman_master_anggota():
     st.title("Data Anggota")
+    boleh_ubah = _boleh_ubah_master()
     st.session_state.setdefault("tambah_anggota_versi", 0)
     
-    if st.button("Tambah Anggota", type="primary", icon=":material/person_add:"):
+    if boleh_ubah and st.button("Tambah Anggota", type="primary", icon=":material/person_add:"):
         st.session_state["mode_edit_peminjam"] = None
         st.session_state["konfirmasi_peminjam"] = None
         st.session_state["mode_tambah"] = "anggota"
         st.session_state["tambah_anggota_versi"] += 1
         
-    if st.session_state.get("mode_tambah") == "anggota":
+    if boleh_ubah and st.session_state.get("mode_tambah") == "anggota":
         st.subheader("Form Tambah Anggota")
         key_awal = f"tambah_anggota_{st.session_state['tambah_anggota_versi']}"
         nim = st.text_input(
@@ -1224,7 +1249,7 @@ def halaman_master_anggota():
         st.markdown("---")
 
     edit_id = st.session_state.get("mode_edit_peminjam")
-    if edit_id is not None:
+    if boleh_ubah and edit_id is not None:
         rows = db.q("SELECT * FROM peminjam WHERE id=?", (edit_id,))
         if not rows:
             st.session_state["mode_edit_peminjam"] = None
@@ -1329,7 +1354,7 @@ def halaman_master_anggota():
             st.markdown("---")
 
     konfirmasi = st.session_state.get("konfirmasi_peminjam")
-    if konfirmasi:
+    if boleh_ubah and konfirmasi:
         if konfirmasi["aksi"] == "edit":
             judul_konfirmasi = "Simpan perubahan data anggota?"
             pesan_konfirmasi = "Apakah Anda yakin ingin menyimpan perubahan data anggota ini?"
@@ -1458,26 +1483,30 @@ def halaman_master_anggota():
         baris[4].write(p["kelas"])
         baris[5].write(p["no_whatsapp"] or "-")
         with baris[6]:
-            edit, hapus = st.columns(2)
-            if edit.button("Edit", key=f"ep_{p['id']}", icon=":material/edit:"):
-                st.session_state["mode_tambah"] = False
-                st.session_state["konfirmasi_peminjam"] = None
-                st.session_state["mode_edit_peminjam"] = p["id"]
-                st.session_state["edit_peminjam_versi"] = (
-                    st.session_state.get("edit_peminjam_versi", 0) + 1
-                )
-                st.rerun()
-            if hapus.button("Hapus", key=f"hp_{p['id']}", icon=":material/delete:"):
-                st.session_state["konfirmasi_peminjam"] = {"aksi": "hapus", "id": p["id"]}
-                st.rerun()
+            if boleh_ubah:
+                edit, hapus = st.columns(2)
+                if edit.button("Edit", key=f"ep_{p['id']}", icon=":material/edit:"):
+                    st.session_state["mode_tambah"] = False
+                    st.session_state["konfirmasi_peminjam"] = None
+                    st.session_state["mode_edit_peminjam"] = p["id"]
+                    st.session_state["edit_peminjam_versi"] = (
+                        st.session_state.get("edit_peminjam_versi", 0) + 1
+                    )
+                    st.rerun()
+                if hapus.button("Hapus", key=f"hp_{p['id']}", icon=":material/delete:"):
+                    st.session_state["konfirmasi_peminjam"] = {"aksi": "hapus", "id": p["id"]}
+                    st.rerun()
+            else:
+                st.caption("Lihat")
 
 def halaman_master_penulis():
     st.title("Data Penulis")
-    if st.button("Tambah Penulis", type="primary", icon=":material/add:"):
+    boleh_ubah = _boleh_ubah_master()
+    if boleh_ubah and st.button("Tambah Penulis", type="primary", icon=":material/add:"):
         st.session_state["mode_edit_penulis"] = None
         st.session_state["mode_tambah"] = "penulis"
 
-    if st.session_state.get("mode_tambah") == "penulis":
+    if boleh_ubah and st.session_state.get("mode_tambah") == "penulis":
         with st.form("f_penulis"):
             nama = st.text_input("Nama Penulis", placeholder="Cth: Andrea Hirata")
             if st.form_submit_button("Tambah", icon=":material/add:"):
@@ -1503,7 +1532,7 @@ def halaman_master_penulis():
         st.markdown("---")
 
     edit_id = st.session_state.get("mode_edit_penulis")
-    if edit_id is not None:
+    if boleh_ubah and edit_id is not None:
         rows = db.q("SELECT * FROM penulis WHERE id=?", (edit_id,))
         if not rows:
             st.session_state["mode_edit_penulis"] = None
@@ -1567,33 +1596,37 @@ def halaman_master_penulis():
         c1, c2 = st.columns([5, 2])
         c1.write(p["nama_penulis"])
         with c2:
-            col1, col2 = st.columns(2)
-            if col1.button("Edit", key=f"epn_{p['id']}", icon=":material/edit:"):
-                st.session_state["mode_tambah"] = False
-                st.session_state["mode_edit_penulis"] = p["id"]
-                st.session_state["edit_penulis_version"] = (
-                    st.session_state.get("edit_penulis_version", 0) + 1
-                )
-                st.rerun()
-            if col2.button("Hapus", key=f"hpn_{p['id']}", icon=":material/delete:"):
-                if p["jml_buku"] > 0:
-                    st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
-                else:
-                    db.x("DELETE FROM penulis WHERE id=?", (p["id"],))
-                    _catat_aktivitas(
-                        "HAPUS", "penulis", p["id"], "Data penulis dihapus."
+            if boleh_ubah:
+                col1, col2 = st.columns(2)
+                if col1.button("Edit", key=f"epn_{p['id']}", icon=":material/edit:"):
+                    st.session_state["mode_tambah"] = False
+                    st.session_state["mode_edit_penulis"] = p["id"]
+                    st.session_state["edit_penulis_version"] = (
+                        st.session_state.get("edit_penulis_version", 0) + 1
                     )
-                    flash("Data penulis berhasil dihapus.")
                     st.rerun()
+                if col2.button("Hapus", key=f"hpn_{p['id']}", icon=":material/delete:"):
+                    if p["jml_buku"] > 0:
+                        st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
+                    else:
+                        db.x("DELETE FROM penulis WHERE id=?", (p["id"],))
+                        _catat_aktivitas(
+                            "HAPUS", "penulis", p["id"], "Data penulis dihapus."
+                        )
+                        flash("Data penulis berhasil dihapus.")
+                        st.rerun()
+            else:
+                st.caption("Lihat")
 
 
 def halaman_master_penerbit():
     st.title("Data Penerbit")
-    if st.button("Tambah Penerbit", type="primary", icon=":material/add:"):
+    boleh_ubah = _boleh_ubah_master()
+    if boleh_ubah and st.button("Tambah Penerbit", type="primary", icon=":material/add:"):
         st.session_state["mode_edit_penerbit"] = None
         st.session_state["mode_tambah"] = "penerbit"
 
-    if st.session_state.get("mode_tambah") == "penerbit":
+    if boleh_ubah and st.session_state.get("mode_tambah") == "penerbit":
         with st.form("f_penerbit"):
             nama = st.text_input("Nama Penerbit", placeholder="Cth: Gramedia")
             if st.form_submit_button("Tambah", icon=":material/add:"):
@@ -1620,7 +1653,7 @@ def halaman_master_penerbit():
         st.markdown("---")
 
     edit_id = st.session_state.get("mode_edit_penerbit")
-    if edit_id is not None:
+    if boleh_ubah and edit_id is not None:
         rows = db.q("SELECT * FROM penerbit WHERE id=?", (edit_id,))
         if not rows:
             st.session_state["mode_edit_penerbit"] = None
@@ -1685,33 +1718,37 @@ def halaman_master_penerbit():
         c1, c2 = st.columns([5, 2])
         c1.write(p["nama_penerbit"])
         with c2:
-            col1, col2 = st.columns(2)
-            if col1.button("Edit", key=f"ept_{p['id']}", icon=":material/edit:"):
-                st.session_state["mode_tambah"] = False
-                st.session_state["mode_edit_penerbit"] = p["id"]
-                st.session_state["edit_penerbit_version"] = (
-                    st.session_state.get("edit_penerbit_version", 0) + 1
-                )
-                st.rerun()
-            if col2.button("Hapus", key=f"hpt_{p['id']}", icon=":material/delete:"):
-                if p["jml_buku"] > 0:
-                    st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
-                else:
-                    db.x("DELETE FROM penerbit WHERE id=?", (p["id"],))
-                    _catat_aktivitas(
-                        "HAPUS", "penerbit", p["id"], "Data penerbit dihapus."
+            if boleh_ubah:
+                col1, col2 = st.columns(2)
+                if col1.button("Edit", key=f"ept_{p['id']}", icon=":material/edit:"):
+                    st.session_state["mode_tambah"] = False
+                    st.session_state["mode_edit_penerbit"] = p["id"]
+                    st.session_state["edit_penerbit_version"] = (
+                        st.session_state.get("edit_penerbit_version", 0) + 1
                     )
-                    flash("Data penerbit berhasil dihapus.")
                     st.rerun()
+                if col2.button("Hapus", key=f"hpt_{p['id']}", icon=":material/delete:"):
+                    if p["jml_buku"] > 0:
+                        st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
+                    else:
+                        db.x("DELETE FROM penerbit WHERE id=?", (p["id"],))
+                        _catat_aktivitas(
+                            "HAPUS", "penerbit", p["id"], "Data penerbit dihapus."
+                        )
+                        flash("Data penerbit berhasil dihapus.")
+                        st.rerun()
+            else:
+                st.caption("Lihat")
 
 
 def halaman_master_kategori():
     st.title("Data Kategori Buku")
-    if st.button("Tambah Kategori", type="primary", icon=":material/add:"):
+    boleh_ubah = _boleh_ubah_master()
+    if boleh_ubah and st.button("Tambah Kategori", type="primary", icon=":material/add:"):
         st.session_state["mode_edit_kategori"] = None
         st.session_state["mode_tambah"] = "kategori"
 
-    if st.session_state.get("mode_tambah") == "kategori":
+    if boleh_ubah and st.session_state.get("mode_tambah") == "kategori":
         with st.form("form_tambah_kategori"):
             nama = st.text_input("Nama Kategori", placeholder="Cth: Sains Populer")
             if st.form_submit_button("Tambah", icon=":material/add:"):
@@ -1737,7 +1774,7 @@ def halaman_master_kategori():
         st.markdown("---")
 
     edit_id = st.session_state.get("mode_edit_kategori")
-    if edit_id is not None:
+    if boleh_ubah and edit_id is not None:
         rows = db.q("SELECT * FROM kategori_buku WHERE id=?", (edit_id,))
         if not rows:
             st.session_state["mode_edit_kategori"] = None
@@ -1806,26 +1843,29 @@ def halaman_master_kategori():
         row[1].write(item["kode"])
         row[2].write(item["jml_buku"])
         with row[3]:
-            edit, hapus = st.columns(2)
-            if edit.button("Edit", key=f"ekat_{item['id']}", icon=":material/edit:"):
-                st.session_state["mode_tambah"] = False
-                st.session_state["mode_edit_kategori"] = item["id"]
-                st.session_state["edit_kategori_version"] = (
-                    st.session_state.get("edit_kategori_version", 0) + 1
-                )
-                st.rerun()
-            if hapus.button("Hapus", key=f"hkat_{item['id']}", icon=":material/delete:"):
-                if item["jml_buku"]:
-                    st.error(
-                        "Kategori tidak dapat dihapus karena masih digunakan oleh buku."
+            if boleh_ubah:
+                edit, hapus = st.columns(2)
+                if edit.button("Edit", key=f"ekat_{item['id']}", icon=":material/edit:"):
+                    st.session_state["mode_tambah"] = False
+                    st.session_state["mode_edit_kategori"] = item["id"]
+                    st.session_state["edit_kategori_version"] = (
+                        st.session_state.get("edit_kategori_version", 0) + 1
                     )
-                else:
-                    db.x("DELETE FROM kategori_buku WHERE id=?", (item["id"],))
-                    _catat_aktivitas(
-                        "HAPUS", "kategori", item["id"], "Data kategori dihapus."
-                    )
-                    flash("Kategori berhasil dihapus.")
                     st.rerun()
+                if hapus.button("Hapus", key=f"hkat_{item['id']}", icon=":material/delete:"):
+                    if item["jml_buku"]:
+                        st.error(
+                            "Kategori tidak dapat dihapus karena masih digunakan oleh buku."
+                        )
+                    else:
+                        db.x("DELETE FROM kategori_buku WHERE id=?", (item["id"],))
+                        _catat_aktivitas(
+                            "HAPUS", "kategori", item["id"], "Data kategori dihapus."
+                        )
+                        flash("Kategori berhasil dihapus.")
+                        st.rerun()
+            else:
+                st.caption("Lihat")
 
 
 def halaman_pengguna(pengguna):
@@ -1836,6 +1876,19 @@ def halaman_pengguna(pengguna):
     st.title("Pengelolaan Pengguna")
     _tampilkan_pesan_autentikasi()
     st.caption("Akun hanya dapat dibuat oleh admin; password tidak ditampilkan kembali.")
+
+    with st.expander("Data Demo"):
+        if db.jumlah_transaksi() == 0:
+            st.info(
+                "Belum ada transaksi. Muat data demo agar dashboard dan halaman "
+                "transaksi terisi otomatis dari master data."
+            )
+            if st.button("Muat Data Demo", icon=":material/dataset:"):
+                jumlah_demo = db.buat_data_demo()
+                flash(f"{jumlah_demo} transaksi demo berhasil dimuat.")
+                st.rerun()
+        else:
+            st.caption("Data transaksi sudah tersedia; data demo tidak dimuat ulang.")
 
     with st.form("form_tambah_pengguna"):
         username = st.text_input(
@@ -1851,8 +1904,8 @@ def halaman_pengguna(pengguna):
             key="user_new_password_confirmation",
         )
         role = st.selectbox(
-            "Peran", ["petugas", "admin"],
-            format_func=lambda value: "Petugas" if value == "petugas" else "Admin",
+            "Peran", ["petugas", "kepala", "admin"],
+            format_func=lambda value: LABEL_PERAN[value],
             key="user_new_role",
         )
         tambah = st.form_submit_button("Tambah Pengguna", type="primary")
@@ -2000,7 +2053,7 @@ def halaman_pengguna(pengguna):
     for akun in akun_terdaftar:
         row = st.columns([2.4, 1, 1, 2, 1.2, 1.2, 1.2])
         row[0].write(akun["username"])
-        row[1].write("Admin" if akun["role"] == "admin" else "Petugas")
+        row[1].write(LABEL_PERAN.get(akun["role"], akun["role"]))
         row[2].write("Aktif" if akun["aktif"] else "Nonaktif")
         row[3].write(akun["dibuat_pada"])
         if row[4].button(
@@ -2106,23 +2159,24 @@ def halaman_laporan():
             icon=":material/download:",
         )
 
-    st.subheader("Jejak Audit")
-    audit = db.daftar_jejak_audit()
-    if audit:
-        st.dataframe(
-            pd.DataFrame([{
-                "Waktu": row["dibuat_pada"],
-                "Pengguna": row["username"],
-                "Aksi": row["aksi"],
-                "Entitas": row["entitas"],
-                "ID Entitas": row["id_entitas"] or "",
-                "Rincian": row["rincian"] or "",
-            } for row in audit]),
-            use_container_width=True,
-            hide_index=True,
-        )
-    else:
-        st.info("Belum ada jejak audit.")
+    if st.session_state["pengguna_login"].get("role") == "admin":
+        st.subheader("Jejak Audit")
+        audit = db.daftar_jejak_audit()
+        if audit:
+            st.dataframe(
+                pd.DataFrame([{
+                    "Waktu": row["dibuat_pada"],
+                    "Pengguna": row["username"],
+                    "Aksi": row["aksi"],
+                    "Entitas": row["entitas"],
+                    "ID Entitas": row["id_entitas"] or "",
+                    "Rincian": row["rincian"] or "",
+                } for row in audit]),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("Belum ada jejak audit.")
 
 # ================= DETAIL =================
 def tampilkan_detail_transaksi(id_trx):
@@ -2157,7 +2211,7 @@ def tampilkan_detail_transaksi(id_trx):
     with c2:
         st.success(f"**ISBN:** {t['isbn']}")
 
-    if t["status"] != "DIBATALKAN" and st.session_state["pengguna_login"]["role"] == "admin":
+    if t["status"] != "DIBATALKAN" and st.session_state["pengguna_login"]["role"] == "kepala":
         st.markdown("---")
         st.subheader("Pembatalan Transaksi")
         alasan = st.text_area(
@@ -2296,9 +2350,9 @@ if not pengguna_login:
     halaman_login()
     st.stop()
 
-if st.session_state["halaman"] == "Pengguna" and pengguna_login["role"] != "admin":
-    st.session_state["halaman"] = "Dashboard"
-    flash("Hanya admin yang dapat mengelola akun pengguna.", "error")
+if st.session_state["halaman"] not in _menu_diizinkan(pengguna_login["role"]):
+    st.session_state["halaman"] = _halaman_awal(pengguna_login["role"])
+    flash("Halaman tersebut tidak tersedia untuk peran Anda.", "error")
     st.rerun()
 
 db.refresh_status()

@@ -86,6 +86,9 @@ class AuthenticationTests(unittest.TestCase):
         petugas = db.buat_pengguna(
             "petugas.testing", "Password Petugas # 2026", "petugas", admin
         )
+        kepala = db.buat_pengguna(
+            "kepala.testing", "Password Kepala # 2026", "kepala", admin
+        )
         anggota = None
         for kandidat in db.q("SELECT * FROM peminjam"):
             aktif = db.q(
@@ -110,9 +113,11 @@ class AuthenticationTests(unittest.TestCase):
 
         with self.assertRaises(PermissionError):
             db.batalkan_transaksi(id_trx, petugas, "Percobaan petugas")
+        with self.assertRaises(PermissionError):
+            db.batalkan_transaksi(id_trx, admin, "Percobaan admin")
 
         self.assertTrue(
-            db.batalkan_transaksi(id_trx, admin, "Kesalahan pencatatan")
+            db.batalkan_transaksi(id_trx, kepala, "Kesalahan pencatatan")
         )
         transaksi = db.q("SELECT * FROM transaksi WHERE id=?", (id_trx,))[0]
         stok_sesudah_batal = db.q(
@@ -143,7 +148,7 @@ class AuthenticationTests(unittest.TestCase):
         stok_setelah_kembali = db.q(
             "SELECT stok_tersedia FROM buku WHERE id=?", (buku["id"],)
         )[0]["stok_tersedia"]
-        db.batalkan_transaksi(id_returned, admin, "Koreksi nota yang sudah selesai")
+        db.batalkan_transaksi(id_returned, kepala, "Koreksi nota yang sudah selesai")
         stok_setelah_batal_selesai = db.q(
             "SELECT stok_tersedia FROM buku WHERE id=?", (buku["id"],)
         )[0]["stok_tersedia"]
@@ -249,7 +254,7 @@ class AuthenticationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             db.hapus_pengguna(admin["id"], admin)
 
-        app = AppTest.from_file(str(APP_PATH)).run()
+        app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
         app.text_input(key="login_username").set_value("admin.testing")
         app.text_input(key="login_password").set_value("Password Aman # 2026")
         app.form_submit_button[0].click().run()
@@ -291,8 +296,42 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertEqual(db.jumlah_pengguna(), 0)
 
+    def test_legacy_role_schema_is_migrated_without_losing_users(self):
+        conn = sqlite3.connect(self.test_db_path)
+        try:
+            conn.execute("DROP TABLE pengguna")
+            conn.execute(
+                """CREATE TABLE pengguna (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('admin','petugas')),
+                    dibuat_pada TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    aktif INTEGER NOT NULL DEFAULT 1 CHECK (aktif IN (0,1)))"""
+            )
+            conn.execute(
+                "INSERT INTO pengguna (username,password_hash,role) VALUES (?,?,?)",
+                ("admin.lama", db.hash_password("Password Lama # 2026"), "admin"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        db.inisialisasi()
+
+        akun = db.q("SELECT * FROM pengguna")[0]
+        self.assertEqual(akun["username"], "admin.lama")
+        self.assertEqual(akun["role"], "admin")
+        self.assertIsNotNone(
+            db.autentikasi_pengguna("admin.lama", "Password Lama # 2026")
+        )
+        kepala = db.buat_pengguna(
+            "kepala.testing", "Password Kepala # 2026", "kepala", dict(akun)
+        )
+        self.assertEqual(kepala["role"], "kepala")
+
     def test_login_logout_and_sessions_are_isolated(self):
-        admin = AppTest.from_file(str(APP_PATH)).run()
+        admin = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
         self.assertFalse(admin.exception)
         self.assertFalse(any(button.key == "nav_dash" for button in admin.button))
         self.assertTrue(any(item.label == "Username" for item in admin.text_input))
@@ -314,7 +353,7 @@ class AuthenticationTests(unittest.TestCase):
         admin.form_submit_button[0].click().run()
         self.assertEqual(db.jumlah_pengguna(), 2)
 
-        petugas = AppTest.from_file(str(APP_PATH)).run()
+        petugas = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
         self.assertFalse(petugas.exception)
         self.assertFalse(any(button.key == "nav_dash" for button in petugas.button))
         petugas.text_input(key="login_username").set_value("petugas.testing")
