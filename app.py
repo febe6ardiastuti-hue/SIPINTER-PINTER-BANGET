@@ -271,6 +271,12 @@ def halaman_login():
             st.session_state["_clear_sensitive_keys"] = [
                 "setup_username", "setup_password", "setup_password_confirmation",
             ]
+            jumlah_demo = db.buat_data_demo()
+            if jumlah_demo:
+                flash(
+                    f"Akun admin dibuat. {jumlah_demo} transaksi demo dimuat "
+                    "dari master data."
+                )
             st.rerun()
         return
 
@@ -436,6 +442,21 @@ def halaman_dashboard():
             """,
             unsafe_allow_html=True,
         )
+
+    pengguna = st.session_state.get("pengguna_login")
+    if (
+        pengguna
+        and pengguna.get("role") == "admin"
+        and db.jumlah_transaksi() == 0
+    ):
+        st.info(
+            "Belum ada transaksi. Muat data demo agar dashboard dan halaman "
+            "transaksi terisi otomatis dari master data."
+        )
+        if st.button("Muat Data Demo", icon=":material/dataset:"):
+            jumlah_demo = db.buat_data_demo()
+            flash(f"{jumlah_demo} transaksi demo berhasil dimuat.")
+            st.rerun()
 
     hari_ini = date.today()
     filter_periode = st.columns(2)

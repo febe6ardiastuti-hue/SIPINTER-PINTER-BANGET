@@ -1,6 +1,7 @@
 """database.py — Skema, data statis (Excel), dan aturan bisnis SIPINTER."""
 import hashlib
 import hmac
+import random
 import secrets
 import sqlite3
 import re
@@ -1182,6 +1183,127 @@ def batalkan_transaksi(id_transaksi, actor=None, alasan=""):
 
 # Alias Bahasa Inggris untuk integrasi dan pengujian API.
 cancel_transaction = batalkan_transaksi
+
+
+def jumlah_transaksi():
+    return q("SELECT COUNT(*) AS n FROM transaksi")[0]["n"]
+
+
+def buat_data_demo(hari_ini=None):
+    """Isi transaksi contoh dari master buku & anggota untuk demo.
+
+    Idempoten: tidak melakukan apa pun bila tabel transaksi sudah berisi data.
+    """
+    hari_ini = hari_ini or date.today()
+    conn = koneksi()
+    dibuat = 0
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT COUNT(*) FROM transaksi").fetchone()[0]:
+            conn.rollback()
+            return 0
+        anggota = [
+            row["id"] for row in conn.execute("SELECT id FROM peminjam ORDER BY id")
+        ]
+        buku_tersedia = [
+            row["id"]
+            for row in conn.execute(
+                "SELECT id FROM buku WHERE stok_tersedia > 0 ORDER BY id"
+            )
+        ]
+        setting = conn.execute(
+            "SELECT lama_pinjam, tarif_denda_per_hari FROM pengaturan WHERE id=1"
+        ).fetchone()
+        if not anggota or not buku_tersedia or not setting:
+            conn.rollback()
+            return 0
+
+        rng = random.Random(42)
+        lama_pinjam = max(int(setting["lama_pinjam"]), 1)
+        tarif = int(setting["tarif_denda_per_hari"])
+
+        def kode_untuk(tanggal):
+            prefix = f"TRX-{tanggal.strftime('%Y%m%d')}-"
+            row = conn.execute(
+                "SELECT kode_transaksi FROM transaksi "
+                "WHERE kode_transaksi LIKE ? ORDER BY id DESC LIMIT 1",
+                (prefix + "%",),
+            ).fetchone()
+            urut = int(row["kode_transaksi"].split("-")[-1]) + 1 if row else 1
+            return f"{prefix}{urut:03d}"
+
+        def tambah(id_peminjam, id_buku, pinjam, tenggat, kembali, status,
+                   hari_terlambat, total_denda, denda_lunas):
+            nonlocal dibuat
+            conn.execute(
+                """INSERT INTO transaksi
+                   (kode_transaksi, id_peminjam, id_buku, tanggal_pinjam,
+                    tanggal_tenggat, tanggal_kembali, hari_terlambat,
+                    total_denda, denda_lunas, status, dibuat_oleh_nama)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,'demo')""",
+                (kode_untuk(pinjam), id_peminjam, id_buku, str(pinjam),
+                 str(tenggat), str(kembali) if kembali else None,
+                 hari_terlambat, total_denda, denda_lunas, status),
+            )
+            dibuat += 1
+
+        jumlah_aktif = min(7, len(anggota), len(buku_tersedia))
+        anggota_aktif = rng.sample(anggota, jumlah_aktif)
+        for urutan, (id_peminjam, id_buku) in enumerate(
+            zip(anggota_aktif, rng.sample(buku_tersedia, jumlah_aktif))
+        ):
+            if urutan < 3:
+                pinjam = hari_ini - timedelta(
+                    days=rng.randint(lama_pinjam + 2, lama_pinjam + 9)
+                )
+                tenggat = pinjam + timedelta(days=lama_pinjam)
+                telat = (hari_ini - tenggat).days
+                tambah(id_peminjam, id_buku, pinjam, tenggat, None,
+                       "TERLAMBAT", telat, telat * tarif, 0)
+            else:
+                pinjam = hari_ini - timedelta(
+                    days=rng.randint(0, max(lama_pinjam - 3, 1))
+                )
+                tenggat = pinjam + timedelta(days=lama_pinjam)
+                tambah(id_peminjam, id_buku, pinjam, tenggat, None,
+                       "DIPINJAM", 0, 0, 0)
+            conn.execute(
+                "UPDATE buku SET stok_tersedia=stok_tersedia-1 "
+                "WHERE id=? AND stok_tersedia>0",
+                (id_buku,),
+            )
+            conn.execute(
+                "UPDATE peminjam SET no_whatsapp=? "
+                "WHERE id=? AND COALESCE(no_whatsapp,'')=''",
+                (f"62812{rng.randint(10_000_000, 99_999_999)}", id_peminjam),
+            )
+
+        for urutan in range(8):
+            id_peminjam = rng.choice(anggota)
+            pinjam = hari_ini - timedelta(days=rng.randint(10, 29))
+            tenggat = pinjam + timedelta(days=lama_pinjam)
+            if urutan < 2 and tenggat < hari_ini:
+                kembali = min(
+                    tenggat + timedelta(days=rng.randint(1, 4)), hari_ini
+                )
+                telat = (kembali - tenggat).days
+                tambah(id_peminjam, rng.choice(buku_tersedia), pinjam, tenggat,
+                       kembali, "DIKEMBALIKAN", telat, telat * tarif, 1)
+            else:
+                kembali = max(
+                    tenggat - timedelta(days=rng.randint(0, 2)),
+                    pinjam + timedelta(days=1),
+                )
+                tambah(id_peminjam, rng.choice(buku_tersedia), pinjam, tenggat,
+                       kembali, "DIKEMBALIKAN", 0, 0, 1)
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return dibuat
 
 
 def rekap_transaksi(tanggal_mulai=None, tanggal_selesai=None):
