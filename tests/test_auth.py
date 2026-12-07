@@ -33,6 +33,19 @@ class AuthenticationTests(unittest.TestCase):
         db.DB_PATH = self.original_db_path
         self.temp_dir.cleanup()
 
+    def test_fresh_database_initialization_handles_nested_transactions(self):
+        db.DB_PATH = Path(self.temp_dir.name) / "fresh.sqlite"
+        try:
+            db.inisialisasi()
+            self.assertGreater(
+                db.q("SELECT COUNT(*) AS jumlah FROM buku")[0]["jumlah"], 0
+            )
+            self.assertGreater(
+                db.q("SELECT COUNT(*) AS jumlah FROM peminjam")[0]["jumlah"], 0
+            )
+        finally:
+            db.DB_PATH = self.test_db_path
+
     def test_password_hash_and_authentication(self):
         password = "Password Aman # 2026"
         user = db.buat_admin_awal("admin.testing", password)
@@ -71,7 +84,7 @@ class AuthenticationTests(unittest.TestCase):
     def test_cancellation_reverses_stock_and_is_audited(self):
         admin = db.buat_admin_awal("admin.testing", "Password Aman # 2026")
         petugas = db.buat_pengguna(
-            "petugas.testing", "Password Petugas # 2026", "petugas"
+            "petugas.testing", "Password Petugas # 2026", "petugas", admin
         )
         anggota = None
         for kandidat in db.q("SELECT * FROM peminjam"):
@@ -142,10 +155,85 @@ class AuthenticationTests(unittest.TestCase):
             db.buat_admin_awal("admin.kedua", "Password Aman # 2027")
         self.assertEqual(db.jumlah_pengguna(), 1)
 
+    def test_auth_reset_is_applied_once_without_removing_library_data(self):
+        admin = db.buat_admin_awal("admin.testing", "Password Aman # 2026")
+        db.buat_sesi_pengguna(admin["id"])
+        conn = sqlite3.connect(self.test_db_path)
+        try:
+            conn.execute("DELETE FROM migrasi_autentikasi")
+            conn.commit()
+        finally:
+            conn.close()
+
+        jumlah_buku = db.q("SELECT COUNT(*) AS jumlah FROM buku")[0]["jumlah"]
+        db.inisialisasi()
+        self.assertEqual(db.jumlah_pengguna(), 0)
+        self.assertEqual(db.daftar_jejak_audit(), [])
+        self.assertEqual(
+            db.q("SELECT COUNT(*) AS jumlah FROM sesi_pengguna")[0]["jumlah"], 0
+        )
+        self.assertEqual(
+            db.q("SELECT COUNT(*) AS jumlah FROM buku")[0]["jumlah"], jumlah_buku
+        )
+
+        db.buat_admin_awal("admin.testing", "Password Aman # 2026")
+        db.inisialisasi()
+        self.assertEqual(db.jumlah_pengguna(), 1)
+
+    def test_single_active_session_timeout_and_account_deactivation(self):
+        admin = db.buat_admin_awal("admin.testing", "Password Aman # 2026")
+        petugas = db.buat_pengguna(
+            "petugas.testing", "Password Petugas # 2026", "petugas", admin
+        )
+
+        sesi_lama = db.buat_sesi_pengguna(petugas["id"])
+        sesi_baru = db.buat_sesi_pengguna(petugas["id"])
+        self.assertFalse(
+            db.perbarui_sesi_pengguna(petugas["id"], sesi_lama)
+        )
+        self.assertTrue(
+            db.perbarui_sesi_pengguna(petugas["id"], sesi_baru)
+        )
+        self.assertFalse(
+            db.perbarui_sesi_pengguna(
+                petugas["id"], sesi_baru, waktu_sekarang=10**12
+            )
+        )
+
+        sesi_aktif = db.buat_sesi_pengguna(petugas["id"])
+        self.assertTrue(db.atur_status_pengguna(petugas["id"], False, admin))
+        self.assertIsNone(
+            db.autentikasi_pengguna("petugas.testing", "Password Petugas # 2026")
+        )
+        self.assertFalse(
+            db.perbarui_sesi_pengguna(petugas["id"], sesi_aktif)
+        )
+        self.assertTrue(db.atur_status_pengguna(petugas["id"], True, admin))
+
+    def test_admin_can_reset_another_users_password_and_revoke_session(self):
+        admin = db.buat_admin_awal("admin.testing", "Password Aman # 2026")
+        petugas = db.buat_pengguna(
+            "petugas.testing", "Password Petugas # 2026", "petugas", admin
+        )
+        token = db.buat_sesi_pengguna(petugas["id"])
+
+        self.assertTrue(
+            db.reset_password_pengguna(
+                petugas["id"], "Password Reset # 2026", admin
+            )
+        )
+        self.assertFalse(db.perbarui_sesi_pengguna(petugas["id"], token))
+        self.assertIsNone(
+            db.autentikasi_pengguna("petugas.testing", "Password Petugas # 2026")
+        )
+        self.assertIsNotNone(
+            db.autentikasi_pengguna("petugas.testing", "Password Reset # 2026")
+        )
+
     def test_admin_can_delete_user_and_audit_history_is_preserved(self):
         admin = db.buat_admin_awal("admin.testing", "Password Aman # 2026")
         petugas = db.buat_pengguna(
-            "petugas.testing", "Password Petugas # 2026", "petugas"
+            "petugas.testing", "Password Petugas # 2026", "petugas", admin
         )
         audit_id = db.catat_jejak_audit(
             petugas["id"],

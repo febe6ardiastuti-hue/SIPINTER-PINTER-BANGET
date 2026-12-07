@@ -19,6 +19,11 @@ _API_AUTENTIKASI_DB = (
     "autentikasi_pengguna",
     "buat_admin_awal",
     "buat_pengguna",
+    "buat_sesi_pengguna",
+    "perbarui_sesi_pengguna",
+    "akhiri_sesi_pengguna",
+    "reset_password_pengguna",
+    "atur_status_pengguna",
     "daftar_pengguna",
 )
 if any(not hasattr(db, nama) for nama in _API_AUTENTIKASI_DB):
@@ -155,6 +160,21 @@ def kirim_dan_catat_whatsapp(id_trx, jenis, no, pesan):
     return berhasil, hasil
 
 def flash(msg, tipe="success"): st.session_state["flash"] = (tipe, msg)
+
+
+def _catat_aktivitas(aksi, entitas, id_entitas=None, rincian=""):
+    pengguna = st.session_state.get("pengguna_login")
+    if pengguna:
+        db.catat_jejak_audit(
+            pengguna["id"],
+            pengguna["username"],
+            aksi,
+            entitas,
+            id_entitas,
+            rincian,
+        )
+
+
 def tampil_flash():
     if st.session_state["flash"]:
         tipe, msg = st.session_state["flash"]; st.session_state["flash"] = None
@@ -174,6 +194,13 @@ def _tampilkan_pesan_autentikasi():
     pesan = st.session_state.pop("_auth_notice", None)
     if pesan:
         st.error(pesan)
+
+
+def _mulai_sesi(pengguna):
+    token = db.buat_sesi_pengguna(pengguna["id"])
+    st.session_state["pengguna_login"] = pengguna
+    st.session_state["_session_token"] = token
+    st.session_state["halaman"] = "Dashboard"
 
 
 def halaman_login():
@@ -240,8 +267,7 @@ def halaman_login():
                     "setup_password", "setup_password_confirmation",
                 ]
                 st.rerun()
-            st.session_state["pengguna_login"] = pengguna
-            st.session_state["halaman"] = "Dashboard"
+            _mulai_sesi(pengguna)
             st.session_state["_clear_sensitive_keys"] = [
                 "setup_username", "setup_password", "setup_password_confirmation",
             ]
@@ -261,8 +287,12 @@ def halaman_login():
             _pesan_autentikasi("Username atau password salah.")
             st.session_state["_clear_sensitive_keys"] = ["login_password"]
             st.rerun()
-        st.session_state["pengguna_login"] = pengguna
-        st.session_state["halaman"] = "Dashboard"
+        try:
+            _mulai_sesi(pengguna)
+        except ValueError:
+            _pesan_autentikasi("Akun tidak aktif atau tidak dapat memulai sesi.")
+            st.session_state["_clear_sensitive_keys"] = ["login_password"]
+            st.rerun()
         st.session_state["_clear_sensitive_keys"] = [
             "login_username", "login_password",
         ]
@@ -373,11 +403,15 @@ def render_sidebar(pengguna):
                     except ValueError as error:
                         st.error(str(error))
                     else:
-                        st.success("Password berhasil diubah.")
+                        _pesan_autentikasi(
+                            "Password berhasil diubah. Silakan masuk kembali."
+                        )
+                        st.rerun()
         if st.button(
             "Keluar", key="logout_button", icon=":material/logout:",
             use_container_width=True,
         ):
+            db.akhiri_sesi_pengguna(st.session_state.get("_session_token"))
             st.session_state.clear()
             st.rerun()
 
@@ -874,8 +908,9 @@ def halaman_master_buku():
                 else:
                     kode_otomatis = db.generate_kode_buku(kat)
                     try:
-                        db.x("""INSERT INTO buku (kode_buku,isbn,judul,kategori,id_penulis,id_penerbit,tahun_terbit,stok_total,stok_tersedia)
+                        id_buku = db.x("""INSERT INTO buku (kode_buku,isbn,judul,kategori,id_penulis,id_penerbit,tahun_terbit,stok_total,stok_tersedia)
                                 VALUES (?,?,?,?,?,?,?,?,?)""", (kode_otomatis, isbn, judul, kat, id_pn, id_pb, tahun, stok, stok))
+                        _catat_aktivitas("TAMBAH", "buku", id_buku, kode_otomatis)
                         st.success(f"Buku {kode_otomatis} berhasil ditambahkan.")
                         st.session_state["mode_tambah"] = False
                         st.rerun()
@@ -976,6 +1011,9 @@ def halaman_master_buku():
                                 data_edit["stok_total"], data_edit["stok_tersedia"], konfirmasi["id"],
                             ),
                         )
+                        _catat_aktivitas(
+                            "UBAH", "buku", konfirmasi["id"], "Data buku diperbarui."
+                        )
                     except sqlite3.IntegrityError:
                         st.error("Perubahan gagal. ISBN tersebut mungkin sudah digunakan oleh buku lain.")
                     else:
@@ -993,6 +1031,9 @@ def halaman_master_buku():
                         flash("Buku tidak dapat dihapus karena sudah tercatat dalam riwayat transaksi.", "error")
                         st.rerun()
                     db.x("DELETE FROM buku WHERE id=?", (konfirmasi["id"],))
+                    _catat_aktivitas(
+                        "HAPUS", "buku", konfirmasi["id"], "Data buku dihapus."
+                    )
                     st.session_state["konfirmasi_buku"] = None
                     flash("Data buku berhasil dihapus.")
                     st.rerun()
@@ -1140,11 +1181,14 @@ def halaman_master_anggota():
                     st.error("WhatsApp harus diawali 62 dan terdiri dari 10-15 digit.")
                 else:
                     try:
-                        db.x(
+                        id_peminjam = db.x(
                             """INSERT INTO peminjam
                                (nim,nama,program_studi,jurusan,kelas,no_whatsapp)
                                VALUES (?,?,?,?,?,?)""",
                             (nim_baru, nama_baru, prodi, jur, kelas, wa_baru),
+                        )
+                        _catat_aktivitas(
+                            "TAMBAH", "peminjam", id_peminjam, "Data anggota ditambahkan."
                         )
                     except sqlite3.IntegrityError:
                         st.error("Gagal menambahkan anggota. NIM tersebut sudah terdaftar.")
@@ -1287,6 +1331,10 @@ def halaman_master_anggota():
                                 konfirmasi["id"],
                             ),
                         )
+                        _catat_aktivitas(
+                            "UBAH", "peminjam", konfirmasi["id"],
+                            "Data anggota diperbarui.",
+                        )
                     except sqlite3.IntegrityError:
                         st.error("Perubahan gagal. NIM tersebut mungkin sudah digunakan anggota lain.")
                     else:
@@ -1304,6 +1352,9 @@ def halaman_master_anggota():
                         flash("Anggota tidak dapat dihapus karena sudah tercatat dalam riwayat transaksi.", "error")
                         st.rerun()
                     db.x("DELETE FROM peminjam WHERE id=?", (konfirmasi["id"],))
+                    _catat_aktivitas(
+                        "HAPUS", "peminjam", konfirmasi["id"], "Data anggota dihapus."
+                    )
                     st.session_state["konfirmasi_peminjam"] = None
                     flash("Data anggota berhasil dihapus.")
                     st.rerun()
@@ -1413,9 +1464,12 @@ def halaman_master_penulis():
                     st.error("Nama penulis wajib diisi.")
                 else:
                     try:
-                        db.x(
+                        id_penulis = db.x(
                             "INSERT INTO penulis (nama_penulis) VALUES (?)",
                             (nama.strip(),),
+                        )
+                        _catat_aktivitas(
+                            "TAMBAH", "penulis", id_penulis, "Data penulis ditambahkan."
                         )
                     except sqlite3.IntegrityError:
                         st.error("Penulis sudah terdaftar.")
@@ -1449,6 +1503,9 @@ def halaman_master_penulis():
                             db.x(
                                 "UPDATE penulis SET nama_penulis=? WHERE id=?",
                                 (nama_edit.strip(), edit_id),
+                            )
+                            _catat_aktivitas(
+                                "UBAH", "penulis", edit_id, "Data penulis diperbarui."
                             )
                         except sqlite3.IntegrityError:
                             st.error("Nama penulis sudah terdaftar.")
@@ -1502,6 +1559,9 @@ def halaman_master_penulis():
                     st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
                 else:
                     db.x("DELETE FROM penulis WHERE id=?", (p["id"],))
+                    _catat_aktivitas(
+                        "HAPUS", "penulis", p["id"], "Data penulis dihapus."
+                    )
                     flash("Data penulis berhasil dihapus.")
                     st.rerun()
 
@@ -1520,9 +1580,13 @@ def halaman_master_penerbit():
                     st.error("Nama penerbit wajib diisi.")
                 else:
                     try:
-                        db.x(
+                        id_penerbit = db.x(
                             "INSERT INTO penerbit (nama_penerbit) VALUES (?)",
                             (nama.strip(),),
+                        )
+                        _catat_aktivitas(
+                            "TAMBAH", "penerbit", id_penerbit,
+                            "Data penerbit ditambahkan.",
                         )
                     except sqlite3.IntegrityError:
                         st.error("Penerbit sudah terdaftar.")
@@ -1556,6 +1620,10 @@ def halaman_master_penerbit():
                             db.x(
                                 "UPDATE penerbit SET nama_penerbit=? WHERE id=?",
                                 (nama_edit.strip(), edit_id),
+                            )
+                            _catat_aktivitas(
+                                "UBAH", "penerbit", edit_id,
+                                "Data penerbit diperbarui.",
                             )
                         except sqlite3.IntegrityError:
                             st.error("Nama penerbit sudah terdaftar.")
@@ -1609,6 +1677,9 @@ def halaman_master_penerbit():
                     st.error("Tidak dapat menghapus data karena masih terdapat buku terkait.")
                 else:
                     db.x("DELETE FROM penerbit WHERE id=?", (p["id"],))
+                    _catat_aktivitas(
+                        "HAPUS", "penerbit", p["id"], "Data penerbit dihapus."
+                    )
                     flash("Data penerbit berhasil dihapus.")
                     st.rerun()
 
@@ -1627,7 +1698,11 @@ def halaman_master_kategori():
                     st.error("Nama kategori wajib diisi.")
                 else:
                     try:
-                        db.tambah_kategori_buku(nama)
+                        id_kategori = db.tambah_kategori_buku(nama)
+                        _catat_aktivitas(
+                            "TAMBAH", "kategori", id_kategori,
+                            "Data kategori ditambahkan.",
+                        )
                     except sqlite3.IntegrityError:
                         st.error("Kategori tersebut sudah terdaftar.")
                     except ValueError as error:
@@ -1661,6 +1736,10 @@ def halaman_master_kategori():
                     else:
                         try:
                             db.ubah_kategori_buku(edit_id, nama_edit)
+                            _catat_aktivitas(
+                                "UBAH", "kategori", edit_id,
+                                "Data kategori diperbarui.",
+                            )
                         except sqlite3.IntegrityError:
                             st.error("Nama kategori tersebut sudah digunakan.")
                         except ValueError as error:
@@ -1721,6 +1800,9 @@ def halaman_master_kategori():
                     )
                 else:
                     db.x("DELETE FROM kategori_buku WHERE id=?", (item["id"],))
+                    _catat_aktivitas(
+                        "HAPUS", "kategori", item["id"], "Data kategori dihapus."
+                    )
                     flash("Kategori berhasil dihapus.")
                     st.rerun()
 
@@ -1759,11 +1841,13 @@ def halaman_pengguna(pengguna):
             _pesan_autentikasi("Konfirmasi password tidak cocok.")
         else:
             try:
-                db.buat_pengguna(username, password, role)
+                db.buat_pengguna(username, password, role, pengguna)
             except ValueError as error:
                 _pesan_autentikasi(str(error))
             except sqlite3.IntegrityError:
                 _pesan_autentikasi("Username tersebut sudah digunakan.")
+            except (PermissionError, sqlite3.Error) as error:
+                _pesan_autentikasi(f"Akun gagal dibuat: {error}")
             else:
                 flash("Akun pengguna berhasil dibuat.")
         st.session_state["_clear_sensitive_keys"] = [
@@ -1772,7 +1856,90 @@ def halaman_pengguna(pengguna):
         st.rerun()
 
     st.subheader("Akun Terdaftar")
-    st.caption("Password dan hash password tidak ditampilkan.")
+    st.caption(
+        "Password dan hash password tidak ditampilkan. Akun nonaktif tidak dapat login."
+    )
+    akun_terdaftar = db.daftar_pengguna()
+    id_reset = st.session_state.get("reset_password_user_id")
+    target_reset = next(
+        (akun for akun in akun_terdaftar if akun["id"] == id_reset), None
+    )
+    if id_reset and not target_reset:
+        st.session_state["reset_password_user_id"] = None
+    if target_reset:
+        st.markdown(f"**Reset password: {target_reset['username']}**")
+        with st.form(f"form_reset_password_{target_reset['id']}", clear_on_submit=True):
+            password_baru = st.text_input(
+                "Password Baru", type="password",
+                key=f"reset_user_password_{target_reset['id']}",
+                help=f"Minimal {db.PASSWORD_MIN_LENGTH} karakter.",
+            )
+            konfirmasi_baru = st.text_input(
+                "Konfirmasi Password Baru", type="password",
+                key=f"reset_user_password_confirmation_{target_reset['id']}",
+            )
+            reset = st.form_submit_button("Simpan Password Baru")
+        if reset:
+            if password_baru != konfirmasi_baru:
+                _pesan_autentikasi("Konfirmasi password baru tidak cocok.")
+            else:
+                try:
+                    db.reset_password_pengguna(
+                        target_reset["id"], password_baru, pengguna
+                    )
+                except (ValueError, PermissionError, sqlite3.Error) as error:
+                    _pesan_autentikasi(f"Password gagal direset: {error}")
+                else:
+                    st.session_state["reset_password_user_id"] = None
+                    if target_reset["id"] == pengguna["id"]:
+                        _pesan_autentikasi(
+                            "Password berhasil direset. Silakan masuk kembali."
+                        )
+                    else:
+                        flash("Password berhasil direset.")
+            st.session_state["_clear_sensitive_keys"] = [
+                f"reset_user_password_{target_reset['id']}",
+                f"reset_user_password_confirmation_{target_reset['id']}",
+            ]
+            st.rerun()
+
+    konfirmasi_status = st.session_state.get("konfirmasi_status_pengguna")
+    if konfirmasi_status:
+        target_status = next(
+            (akun for akun in akun_terdaftar
+             if akun["id"] == konfirmasi_status["id"]),
+            None,
+        )
+        if not target_status:
+            st.session_state["konfirmasi_status_pengguna"] = None
+        else:
+            with st.container(border=True):
+                st.warning(
+                    f"Nonaktifkan akun **{target_status['username']}**? "
+                    "Sesi aktifnya akan berakhir."
+                )
+                konfirmasi_col, batal_col = st.columns(2)
+                if konfirmasi_col.button(
+                    "Ya, Nonaktifkan",
+                    key="konfirmasi_nonaktifkan_pengguna_ya",
+                    type="primary",
+                ):
+                    try:
+                        db.atur_status_pengguna(
+                            target_status["id"], False, pengguna
+                        )
+                    except (ValueError, PermissionError, sqlite3.Error) as error:
+                        st.error(f"Akun gagal dinonaktifkan: {error}")
+                    else:
+                        st.session_state["konfirmasi_status_pengguna"] = None
+                        flash("Akun pengguna berhasil dinonaktifkan.")
+                        st.rerun()
+                if batal_col.button(
+                    "Batal", key="konfirmasi_nonaktifkan_pengguna_batal"
+                ):
+                    st.session_state["konfirmasi_status_pengguna"] = None
+                    st.rerun()
+
     konfirmasi_hapus = st.session_state.get("konfirmasi_hapus_pengguna")
     if konfirmasi_hapus:
         with st.container(border=True):
@@ -1803,17 +1970,48 @@ def halaman_pengguna(pengguna):
                 st.session_state["konfirmasi_hapus_pengguna"] = None
                 st.rerun()
 
-    header = st.columns([3, 2, 3, 1.5])
-    for column, label in zip(header, ("Username", "Peran", "Dibuat", "Aksi")):
+    header = st.columns([2.4, 1, 1, 2, 1.2, 1.2, 1.2])
+    for column, label in zip(
+        header,
+        ("Username", "Peran", "Status", "Dibuat", "Password", "Status", "Akun"),
+    ):
         column.markdown(f"**{label}**")
-    for akun in db.daftar_pengguna():
-        row = st.columns([3, 2, 3, 1.5])
+    for akun in akun_terdaftar:
+        row = st.columns([2.4, 1, 1, 2, 1.2, 1.2, 1.2])
         row[0].write(akun["username"])
         row[1].write("Admin" if akun["role"] == "admin" else "Petugas")
-        row[2].write(akun["dibuat_pada"])
+        row[2].write("Aktif" if akun["aktif"] else "Nonaktif")
+        row[3].write(akun["dibuat_pada"])
+        if row[4].button(
+            "Reset",
+            key=f"reset_password_pengguna_{akun['id']}",
+            icon=":material/key:",
+        ):
+            st.session_state["reset_password_user_id"] = akun["id"]
+            st.rerun()
         if akun["id"] == pengguna["id"]:
-            row[3].caption("Akun aktif")
-        elif row[3].button(
+            row[5].caption("Sesi Anda")
+        elif akun["aktif"]:
+            if row[5].button(
+                "Nonaktifkan", key=f"nonaktifkan_pengguna_{akun['id']}"
+            ):
+                st.session_state["konfirmasi_status_pengguna"] = {
+                    "id": akun["id"],
+                }
+                st.rerun()
+        elif row[5].button(
+            "Aktifkan", key=f"aktifkan_pengguna_{akun['id']}"
+        ):
+            try:
+                db.atur_status_pengguna(akun["id"], True, pengguna)
+            except (ValueError, PermissionError, sqlite3.Error) as error:
+                st.error(f"Akun gagal diaktifkan: {error}")
+            else:
+                flash("Akun pengguna berhasil diaktifkan.")
+                st.rerun()
+        if akun["id"] == pengguna["id"]:
+            row[6].caption("Akun Anda")
+        elif row[6].button(
             "Hapus",
             key=f"hapus_pengguna_{akun['id']}",
             icon=":material/delete:",
@@ -2063,6 +2261,16 @@ def tampilkan_detail_buku(id_buk):
 
 # ================= ROUTING UTAMA =================
 pengguna_login = st.session_state.get("pengguna_login")
+if pengguna_login and not db.perbarui_sesi_pengguna(
+    pengguna_login["id"], st.session_state.get("_session_token")
+):
+    pesan = st.session_state.get("_auth_notice")
+    st.session_state.clear()
+    _pesan_autentikasi(pesan or (
+        "Sesi login telah berakhir atau digantikan oleh login baru. "
+        "Silakan masuk kembali."
+    ))
+    pengguna_login = None
 if not pengguna_login:
     halaman_login()
     st.stop()
